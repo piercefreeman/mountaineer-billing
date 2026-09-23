@@ -485,6 +485,15 @@ def _prune_schema_for_codegen(schema: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(schema_components, dict):
         raise RuntimeError("Stripe OpenAPI schema is missing components.schemas")
 
+    # Managed Payments returns Stripe as the merchant of record, but the
+    # published OpenAPI schema omits this account reference enum value.
+    if schema["info"]["version"] >= "2025-03-31":
+        account_reference = schema_components.get("connect_account_reference")
+        if account_reference is not None:
+            account_types = account_reference["properties"]["type"]["enum"]
+            if "stripe" not in account_types:
+                account_types.append("stripe")
+
     root_schema_keys = tuple(dict.fromkeys(SCHEMA_KEYS_BY_OBJECT_TYPE.values()))
     pending_schema_keys = list(root_schema_keys)
     reachable_schema_keys: set[str] = set()

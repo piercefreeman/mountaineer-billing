@@ -2593,6 +2593,7 @@ class Account4(RootModel[str]):
 class Type14(StrEnum):
     account = 'account'
     self = 'self'
+    stripe = 'stripe'
 
 
 class Destination1(RootModel[str]):
