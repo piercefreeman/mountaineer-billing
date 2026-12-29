@@ -10,10 +10,34 @@ through step 5. To try an unreleased version from a sibling checkout, use
 `uv add --editable ../mountaineer-billing` at step 1. Keep the sample file
 names or adjust the imports below.
 
-The catalog uses two different units. `price.cost=1999` is the amount in
-US cents that Stripe charges. `quantity=50` is the number of credits the user
-receives for the `ITEM_GENERATION` meter. For a credit-only app, set
-`BILLING_PRODUCTS = [CREDIT_PACK]`.
+## Define a credit pack
+
+For a credit-only app, use these definitions for `CREDIT_PACK` and
+`BILLING_PRODUCTS` in `myapp/enums.py`. Keep the imports, IDs and
+`BILLING_METERED` from step 2 of Getting Started.
+
+```python
+CREDIT_PACK = LicensedProduct(
+    id=ProductID.CREDIT_PACK,
+    name="50 Credits",
+    entitlements=[
+        CountDownMeteredAllocation(
+            asset=MeteredID.ITEM_GENERATION,
+            quantity=50,  # Credits granted per pack
+        ),
+    ],
+    prices=[
+        Price(
+            id=PriceID.DEFAULT,
+            currency="USD",
+            cost=1999,  # Stripe charges $19.99 (1,999 cents)
+            frequency=PriceBillingInterval.ONETIME,
+        ),
+    ],
+)
+
+BILLING_PRODUCTS = [CREDIT_PACK]
+```
 
 ## Prepare the database
 
