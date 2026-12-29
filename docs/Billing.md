@@ -143,6 +143,11 @@ credits" and "one-time credit pack" experiences.
 
 A price describes how money is collected for a product.
 
+`Price.currency` accepts three ASCII letters in any case and defaults to
+`"usd"`. For example, `currency="EUR"` is stored and serialized as `"eur"`.
+The shared `CurrencyCode` type checks the format. Stripe determines which
+currencies your account can use.
+
 The same product can have different prices for different intervals or regions.
 A price may be:
 
@@ -192,8 +197,18 @@ the time window of that access and whether it should be treated as perpetual.
 That lets the repo express several common user experiences in one model:
 
 - an active subscription that is still granting access
-- a canceled subscription whose access has ended
+- a trialing subscription with a smaller allowance on selected meters
 - a one-time purchase that should continue to exist as a permanent reserve
+
+Only active and trialing subscriptions can contribute quota. The
+`Subscription` table retains other statuses for billing management.
+`get_user_resources` includes a grant from its start up to, but excluding,
+its end. It excludes trial grants with no available meters. For plans with
+multiple meters, check the allocation for the requested meter.
+
+Set [trial allowances](Subscriptions.md#define-the-pro-plan) on each
+`CountDownMeteredAllocation`. A missing `trial_quantity` inherits the
+active quantity. A zero value disables that meter during trials.
 
 ### Allocation
 
@@ -295,9 +310,20 @@ The repo therefore uses a projection flow:
 4. trigger projection work for the relevant customer
 5. rebuild `CheckoutSession`, `Subscription`, `ResourceAccess`, and `Payment`
 
-This keeps the application side simple. Account pages, feature gates, and quota
-checks can read local tables with stable meanings instead of repeatedly
-re-deriving billing state from raw Stripe payloads.
+The webhook returns 400 for invalid signatures or malformed event envelopes
+and 503 for missing Stripe configuration. An identical retry can resubmit
+work using the original event row. Reusing the same event ID with a different
+payload returns 409 and leaves that row intact. Database and worker failures
+remain retryable.
+
+Snapshot writes mark the customer's projection pending. If a later page
+fails to load, the last complete snapshot stays in place and the customer
+remains pending. Retry the event or run `billing-sync down` to finish the
+import. A rebuild checks its inputs again before replacing access and payments.
+
+A paid invoice takes precedence over the matching Checkout payment. Checkout
+still grants the purchased resources. Two distinct lines at the same price
+count separately.
 
 It also gives you a clean operational story:
 

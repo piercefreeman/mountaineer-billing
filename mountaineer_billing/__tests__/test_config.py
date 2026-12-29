@@ -1,3 +1,5 @@
+import pytest
+
 from mountaineer_billing.__tests__ import conf_models as models
 from mountaineer_billing.config import BillingConfig, BillingModels
 
@@ -25,3 +27,51 @@ def test_billing_models_accepts_nested_model_config() -> None:
     assert config.BILLING_MODELS.USER is models.User
     assert config.BILLING_MODELS.PRODUCT_PRICE is models.ProductPrice
     assert config.BILLING_MODELS.PROJECTION_STATE is models.BillingProjectionState
+
+
+def test_negative_trial_quota_is_invalid() -> None:
+    with pytest.raises(ValueError, match="trial_quantity"):
+        models.CountDownMeteredAllocation(
+            asset=models.MeteredID.ITEM_GENERATION, quantity=20, trial_quantity=-1
+        )
+
+
+def test_duplicate_products_fail_before_sync() -> None:
+    gold, pack = models.BILLING_PRODUCTS
+    with pytest.raises(ValueError, match="Duplicate product"):
+        BillingConfig(
+            STRIPE_API_KEY="",
+            STRIPE_WEBHOOK_SECRET="",
+            BILLING_PRODUCTS=[gold, pack, gold],
+            BILLING_METERED=models.BILLING_METERED,
+        )
+
+
+def test_duplicate_prices_fail_before_sync() -> None:
+    gold, pack = models.BILLING_PRODUCTS
+    with pytest.raises(ValueError, match="Duplicate price"):
+        models.LicensedProduct(
+            id=gold.id, name=gold.name, prices=[*gold.prices, *pack.prices]
+        )
+
+
+def test_catalog_currency_uses_stripe_spelling() -> None:
+    price = models.Price(
+        id=models.PriceID.DEFAULT,
+        frequency=models.PriceBillingInterval.MONTH,
+        currency="EuR",
+    )
+    assert price.currency == "eur"
+    assert price.model_dump(mode="json")["currency"] == "eur"
+    price.currency = "USD"
+    assert price.currency == "usd"
+
+
+@pytest.mark.parametrize("currency", ["", "us", "usdd", "u5d", " usd ", "Krw"])
+def test_catalog_rejects_malformed_currency(currency: str) -> None:
+    with pytest.raises(ValueError, match="currency"):
+        models.Price(
+            id=models.PriceID.DEFAULT,
+            frequency=models.PriceBillingInterval.MONTH,
+            currency=currency,
+        )

@@ -39,6 +39,7 @@ class ProductID(ProductIDBase):
 
 class MeteredID(MeteredIDBase):
     ITEM_GENERATION = "ITEM_GENERATION"
+    STORAGE = "STORAGE"
 
 
 class User(models.UserBillingMixin, auth_models.UserAuthMixin):

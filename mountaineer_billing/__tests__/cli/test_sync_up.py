@@ -129,6 +129,12 @@ def test_price_equality_ignores_id(
     assert (price_a == price_b) is expected_equality
 
 
+@pytest.mark.parametrize("currency", ["USD", "usd1"])
+def test_remote_price_requires_canonical_currency(currency: str) -> None:
+    with pytest.raises(ValueError, match="currency"):
+        RemotePrice(product="prod_test", unit_amount=200, currency=currency)
+
+
 @pytest.mark.asyncio
 async def test_calculate_sync_diff_empty_remote(
     config: models.AppConfig,
@@ -161,7 +167,9 @@ async def test_calculate_sync_diff_empty_remote(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [False, True])
 async def test_calculate_sync_diff_existing_remote(
+    duplicate: bool,
     config: models.AppConfig,
     db_connection: DBConnection,
 ) -> None:
@@ -191,7 +199,7 @@ async def test_calculate_sync_diff_existing_remote(
                     "id": f"price_{i + 1}_{j + 1}",
                     "product": f"product_{i + 1}",
                     "unit_amount": price.cost,
-                    "currency": price.currency.lower(),
+                    "currency": price.currency,
                     "recurring": {
                         "interval": price.frequency.value.lower(),
                         "usage_type": "licensed",
@@ -216,6 +224,13 @@ async def test_calculate_sync_diff_existing_remote(
         mock_price_list.return_value.auto_paging_iter.return_value = existing_prices
 
         syncer = BillingSync(config=config)
+        if duplicate:
+            copied = existing_prices[0].to_dict()
+            copied["id"] = "price_duplicate"
+            existing_prices.append(stripe.Price.construct_from(copied, None))
+            with pytest.raises(ValueError, match="Multiple Stripe prices"):
+                await syncer.calculate_sync_diff(config.BILLING_PRODUCTS, db_connection)
+            return
         sync_diff = await syncer.calculate_sync_diff(
             products=config.BILLING_PRODUCTS,
             db_connection=db_connection,
@@ -395,11 +410,12 @@ async def test_store_price_mapping_avoids_duplicates(
         id="price_123",
         product="product_123",
         unit_amount=price.cost,
-        currency=price.currency.lower(),
+        currency=price.currency,
     )
 
-    await syncer._store_price_mapping(product, price, remote_price, db_connection)
-    await syncer._store_price_mapping(product, price, remote_price, db_connection)
+    changes = SyncDiff(prices_to_store_locally=[(product, price, remote_price)])
+    await syncer._apply_sync_changes(changes, db_connection)
+    await syncer._apply_sync_changes(changes, db_connection)
 
     product_query = select(models.ProductPrice).where(
         models.ProductPrice.product_id == product.id,

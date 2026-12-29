@@ -93,3 +93,31 @@ def test_prorated_grants_sum_before_truncation(
     ]
     allocation = BillingDependencies.get_user_allocation_metered(config, grants)
     assert allocation[models.MeteredID.ITEM_GENERATION].perpetual == expected
+
+
+@pytest.mark.asyncio
+async def test_grant_is_valid_from_start_until_exclusive_end(
+    config: models.AppConfig, db_connection: DBConnection, user: models.User
+) -> None:
+    from datetime import timedelta
+
+    from freezegun import freeze_time
+
+    start = datetime(2026, 3, 21, tzinfo=UTC)
+    await db_connection.insert(
+        [
+            models.ResourceAccess(
+                user_id=user.id,
+                product_id=models.ProductID.ONEOFF_50_ITEMS,
+                is_perpetual=True,
+                started_datetime=start,
+                ended_datetime=start + timedelta(seconds=2),
+            )
+        ]
+    )
+    for seconds, active in [(-1, False), (0, True), (1, True), (2, False), (3, False)]:
+        with freeze_time(start + timedelta(seconds=seconds), real_asyncio=True):
+            resources = await BillingDependencies.get_user_resources(
+                config, db_connection, user
+            )
+            assert bool(resources) == active

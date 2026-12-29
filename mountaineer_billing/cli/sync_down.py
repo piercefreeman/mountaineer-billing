@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from time import monotonic
-from typing import Any, cast
+from typing import Any
 
 import stripe
 from iceaxe import DBConnection
@@ -15,8 +15,8 @@ from mountaineer_billing.cli.sync_down_reporter import (
     format_duration as format_duration,
 )
 from mountaineer_billing.cli.sync_up import (
-    HasPriceMappingData,
-    upsert_price_mapping_from_stripe_price,
+    price_mapping_from_stripe_price,
+    store_price_mappings,
 )
 from mountaineer_billing.cli.waymark import run_workflow_nonblocking
 from mountaineer_billing.config import BillingConfig
@@ -28,6 +28,8 @@ from mountaineer_billing.daemons.reload_stripe_object import (
     stripe_object_to_dict,
     upsert_stripe_object_snapshot,
 )
+from mountaineer_billing.models import ProductPrice
+from mountaineer_billing.stripe.types import StripePriceAdapter
 
 
 def list_charges(**kwargs: Any) -> stripe.ListObject[stripe.Charge]:
@@ -123,6 +125,7 @@ class StripeSyncDown:
 
         customer_ids_to_materialize: set[str] = set()
         summary = SyncDownSummary()
+        mappings: list[ProductPrice] = []
 
         for endpoint in SYNC_DOWN_ENDPOINTS:
             synced_count = 0
@@ -148,15 +151,23 @@ class StripeSyncDown:
                     continue
                 seen_stripe_ids.add(stripe_id)
 
-                typed_payload = OBJECT_TYPE_TO_ADAPTER[
-                    endpoint.object_type
-                ].validate_python(
-                    payload_data,
-                    api_version=self.api_version,
-                )
+                if endpoint.object_type == "price":
+                    price = StripePriceAdapter.validate_python(
+                        payload_data, api_version=self.api_version
+                    )
+                    mapping = price_mapping_from_stripe_price(self.config, price)
+                    if mapping is not None:
+                        mappings.append(mapping)
+                    typed_payload = price
+                else:
+                    typed_payload = OBJECT_TYPE_TO_ADAPTER[
+                        endpoint.object_type
+                    ].validate_python(payload_data, api_version=self.api_version)
+                if typed_payload is None:
+                    raise ValueError(f"Empty Stripe payload for {stripe_id}")
                 persisted_object = await upsert_stripe_object_snapshot(
                     object_type=endpoint.object_type,
-                    object_payload=cast(BaseModel, typed_payload),
+                    object_payload=typed_payload,
                     livemode=bool(payload_data.get("livemode", False)),
                     latest_event_created_at=None,
                     config=self.config,
@@ -164,16 +175,6 @@ class StripeSyncDown:
                     include_latest_event_created_at=False,
                 )
                 synced_count += 1
-
-                if endpoint.object_type == "price":
-                    price_payload = cast(HasPriceMappingData, typed_payload)
-                    stored_mapping = await upsert_price_mapping_from_stripe_price(
-                        config=self.config,
-                        remote_price=price_payload,
-                        db_connection=db_connection,
-                    )
-                    if stored_mapping:
-                        summary.price_mappings_upserted += 1
 
                 if persisted_object.stripe_customer_id:
                     customer_ids_to_materialize.add(persisted_object.stripe_customer_id)
@@ -184,6 +185,10 @@ class StripeSyncDown:
                     reporter=reporter,
                 )
 
+            if endpoint.object_type == "price":
+                summary.price_mappings_upserted = await store_price_mappings(
+                    self.config, db_connection, mappings, full_catalog=True
+                )
             summary.synced_counts[endpoint.object_type] = synced_count
             self._log_endpoint_completed(
                 progress=progress,

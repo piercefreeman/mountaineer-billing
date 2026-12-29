@@ -6,8 +6,9 @@ available to clients. We will sync these to Stripe to generate your products.
 
 from abc import ABC, abstractmethod
 from enum import StrEnum
+from typing import Annotated
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from mountaineer_billing.enums import PriceBillingInterval, RollupType
 
@@ -73,16 +74,22 @@ class CountDownMeteredAllocation(BaseModel):
     # the case of one-off purchases, these will be the total amount of
     # credits purchased.
     quantity: int
+    # None inherits the paid allowance. Zero reserves this meter for active plans.
+    trial_quantity: int | None = Field(default=None, ge=0, strict=True)
 
-    # Determines when this quota is reset. Might be different
-    # from the billing cycle; ie. if you want to reset every
-    # 30 days but bill every year. Will be taken relative to
-    # the user's billing cycle start date.
-    # frequency: PriceBillingInterval
+    def units(self, *, trial: bool) -> int:
+        return (
+            self.trial_quantity
+            if trial and self.trial_quantity is not None
+            else self.quantity
+        )
 
     model_config = {
         "extra": "forbid",
     }
+
+
+CurrencyCode = Annotated[str, StringConstraints(strict=True, pattern=r"^[a-z]{3}$")]
 
 
 class Price(BaseModel):
@@ -97,11 +104,15 @@ class Price(BaseModel):
     # For a regular LicensedProduct, this is the only price that the user will pay.
     # For a MeteredProduct, this is the price for each unit of the metered asset.
     cost: int = 0
-    currency: str = "USD"
+    # Catalog input accepts either case. Stripe and stored amounts use lowercase.
+    currency: Annotated[
+        CurrencyCode, StringConstraints(pattern=r"^[A-Za-z]{3}$", to_lower=True)
+    ] = "usd"
     frequency: PriceBillingInterval
 
     model_config = {
         "extra": "forbid",
+        "validate_assignment": True,
     }
 
 
@@ -114,6 +125,13 @@ class ProductBase(BaseModel, ABC):
     name: str
 
     prices: list[Price] = []
+
+    @field_validator("prices")
+    @classmethod
+    def unique_prices(cls, prices: list[Price]) -> list[Price]:
+        if len({price.id for price in prices}) != len(prices):
+            raise ValueError("Duplicate price ID within a product")
+        return prices
 
     # A list of features that are included with this product, used for pricing
     # pages if generated automatically

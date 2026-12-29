@@ -274,7 +274,7 @@ async def enable_refill(
         price_id=price.id,
         threshold=threshold,
         terms=(
-            f"Save my card and charge {price.currency} {dollars}.{cents:02d} "
+            f"Save my card and charge {price.currency.upper()} {dollars}.{cents:02d} "
             f"for {allocation.quantity} credits whenever my balance is below "
             f"{threshold}, including now. I can turn this off in billing settings."
         ),

@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
 from datetime import datetime, timedelta
-from decimal import Decimal
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import UUID
 
 from iceaxe import DBConnection, column, delete, or_, select
@@ -16,6 +15,7 @@ from mountaineer_billing.models import PrepaidTerms, UserBillingMixin
 from mountaineer_billing.stripe.types import (
     StripeCheckoutSessionPayload,
     StripeInvoicePayload,
+    StripePricePayload,
     StripeSubscriptionPayload,
 )
 
@@ -27,86 +27,35 @@ from .reload_stripe_object import (
     validate_prepaid_checkout,
 )
 
+if TYPE_CHECKING:
+    from mountaineer_billing.stripe.types import StripeInvoiceLine
 
-def subscription_items(payload: StripeSubscriptionPayload) -> Sequence[object]:
-    return payload.items.data if payload and payload.items else ()
+PROJECTION_SOURCES = ("checkout.session", "invoice", "subscription")
 
 
-def line_item_price_id(payload: object) -> str | None:
-    price_id = nested_stripe_id(getattr(payload, "price", None)) or nested_stripe_id(
-        getattr(payload, "plan", None)
+@runtime_checkable
+class _LegacyInvoiceLine(Protocol):
+    @property
+    def price(self) -> StripePricePayload: ...
+
+
+def invoice_line_price(line: StripeInvoiceLine) -> tuple[str | None, int | None]:
+    """Invoice lines switched from price to pricing.price_details in Basil."""
+    if isinstance(line, _LegacyInvoiceLine):
+        if line.price is None:
+            return None, None
+        return line.price.id, line.price.unit_amount
+
+    pricing = line.pricing
+    if pricing is None or pricing.price_details is None:
+        return None, None
+    amount = pricing.unit_amount_decimal
+    unit = (
+        int(amount)
+        if amount is not None and amount == amount.to_integral_value()
+        else None
     )
-    if price_id:
-        return price_id
-
-    pricing = getattr(payload, "pricing", None)
-    if pricing is None:
-        return None
-
-    price_details = getattr(pricing, "price_details", None)
-    if price_details is None:
-        return None
-
-    return nested_stripe_id(price_details.price)
-
-
-def line_item_product_id(payload: object) -> str | None:
-    price = getattr(payload, "price", None)
-    product_id = nested_stripe_id(getattr(price, "product", None))
-    if product_id:
-        return product_id
-
-    plan = getattr(payload, "plan", None)
-    product_id = nested_stripe_id(getattr(plan, "product", None))
-    if product_id:
-        return product_id
-
-    pricing = getattr(payload, "pricing", None)
-    if pricing is None:
-        return None
-
-    price_details = getattr(pricing, "price_details", None)
-    if price_details is None:
-        return None
-
-    return nested_stripe_id(price_details.product)
-
-
-def line_item_subscription_id(payload: object) -> str | None:
-    subscription_id = nested_stripe_id(getattr(payload, "subscription", None))
-    if subscription_id:
-        return subscription_id
-
-    parent = getattr(payload, "parent", None)
-    if parent is None:
-        return None
-
-    subscription_item_details = getattr(parent, "subscription_item_details", None)
-    if subscription_item_details is None:
-        return None
-
-    return nested_stripe_id(subscription_item_details.subscription)
-
-
-def line_item_unit_amount(payload: object) -> int | None:
-    price = getattr(payload, "price", None)
-    unit_amount = getattr(price, "unit_amount", None)
-    if isinstance(unit_amount, int):
-        return unit_amount
-
-    pricing = getattr(payload, "pricing", None)
-    if pricing is None:
-        return None
-
-    unit_amount_decimal = getattr(pricing, "unit_amount_decimal", None)
-    if isinstance(unit_amount_decimal, int):
-        return unit_amount_decimal
-
-    if isinstance(unit_amount_decimal, Decimal):
-        if unit_amount_decimal == unit_amount_decimal.to_integral_value():
-            return int(unit_amount_decimal)
-
-    return None
+    return nested_stripe_id(pricing.price_details.price), unit
 
 
 def invoice_is_paid(payload: StripeInvoicePayload) -> bool:
@@ -142,7 +91,7 @@ def subscription_period_start(payload: StripeSubscriptionPayload) -> datetime | 
     if direct:
         return direct
 
-    items = subscription_items(payload)
+    items = payload.items.data if payload.items else ()
     if items:
         return to_datetime(getattr(items[0], "current_period_start", None))
 
@@ -158,7 +107,7 @@ def subscription_period_end(payload: StripeSubscriptionPayload) -> datetime | No
     if direct:
         return direct
 
-    items = subscription_items(payload)
+    items = payload.items.data if payload.items else ()
     if items:
         return to_datetime(getattr(items[0], "current_period_end", None))
 
@@ -170,21 +119,24 @@ class MaterializeSubscriptionsRequest(BaseModel):
     internal_user_id: UUID | None = None
 
 
-class ProductPriceReference(BaseModel):
-    stripe_price_id: str
-    product_id: str
-
-
 class LoadMaterializationContextResponse(BaseModel):
     stripe_customer_id: str
     internal_user_id: UUID | None = None
     user_id: UUID
     checkout_sessions: list[StripeCheckoutSessionPayload] = Field(default_factory=list)
     prepaid_terms: dict[str, PrepaidTerms] = Field(default_factory=dict)
-    checkout_versions: dict[str, datetime] = Field(default_factory=dict)
+    source_versions: dict[str, datetime | None] = Field(default_factory=dict)
     invoices: list[StripeInvoicePayload] = Field(default_factory=list)
     subscriptions: list[StripeSubscriptionPayload] = Field(default_factory=list)
-    product_prices: list[ProductPriceReference] = Field(default_factory=list)
+    product_ids_by_price: dict[str, str] = Field(default_factory=dict)
+
+    def product_for(self, stripe_price_id: str) -> str:
+        try:
+            return self.product_ids_by_price[stripe_price_id]
+        except KeyError as exc:
+            raise ValueError(
+                f"Local plan not found for stripe price {stripe_price_id}"
+            ) from exc
 
     def validated_prepaid_terms(
         self, session: StripeCheckoutSessionPayload
@@ -236,6 +188,8 @@ class ResourceAccessMaterializedRecord(BaseModel):
     ended_datetime: datetime | None = None
     stripe_subscription_id: str | None = None
     is_perpetual: bool = False
+    is_trial: bool = False
+    quota_renews_at: datetime | None = None
     prepaid_units: dict[str, int] | None = None
     prorated_usage: float = 1.0
     stripe_price_id: str | None = None
@@ -254,11 +208,39 @@ class PaymentMaterializedRecord(BaseModel):
     stripe_invoice_id: str | None = None
     user_id: UUID
 
+    @classmethod
+    def from_line(
+        cls,
+        context: LoadMaterializationContextResponse,
+        *,
+        price_id: str,
+        amount: int,
+        unit_amount: int | None,
+        quantity: int | None,
+        invoice_id: str | None,
+        subscription_id: str | None = None,
+    ) -> PaymentMaterializedRecord:
+        total = (
+            unit_amount * (1 if quantity is None else quantity)
+            if unit_amount is not None
+            else amount
+        )
+        return cls(
+            user_id=context.user_id,
+            stripe_customer_id=context.stripe_customer_id,
+            stripe_subscription_id=subscription_id,
+            stripe_invoice_id=invoice_id,
+            stripe_price_id=price_id,
+            paid_amount=amount,
+            total_price_amount=total,
+            price_ratio=amount / total if total else 1.0,
+        )
+
 
 class MaterializedSubscriptionState(BaseModel):
     stripe_customer_id: str
     user_id: UUID
-    checkout_versions: dict[str, datetime] = Field(default_factory=dict)
+    source_versions: dict[str, datetime | None] = Field(default_factory=dict)
     checkout_sessions: list[CheckoutSessionMaterializedRecord] = Field(
         default_factory=list
     )
@@ -267,6 +249,191 @@ class MaterializedSubscriptionState(BaseModel):
         default_factory=list
     )
     payments: list[PaymentMaterializedRecord] = Field(default_factory=list)
+
+    def add_invoices(self, context: LoadMaterializationContextResponse) -> set[str]:
+        """Account for paid invoice lines before considering Checkout payments."""
+        paid_invoices: set[str] = set()
+        for invoice in context.invoices:
+            if invoice is None or not invoice.id or not invoice_is_paid(invoice):
+                continue
+            if not invoice.lines or invoice.lines.has_more:
+                raise ValueError(f"Incomplete invoice lines for {invoice.id}")
+            # Subscription links moved from the invoice to individual line parents.
+            subscription_id = nested_stripe_id(getattr(invoice, "subscription", None))
+            seen_lines: set[str] = set()
+            for line in invoice.lines.data:
+                if line.id in seen_lines:
+                    continue
+                seen_lines.add(line.id)
+                price_id, unit_amount = invoice_line_price(line)
+                if not price_id:
+                    continue
+                parent = None if isinstance(line, _LegacyInvoiceLine) else line.parent
+                details = parent.subscription_item_details if parent else None
+                line_subscription = nested_stripe_id(line.subscription) or (
+                    nested_stripe_id(details.subscription) if details else None
+                )
+                self.payments.append(
+                    PaymentMaterializedRecord.from_line(
+                        context,
+                        price_id=price_id,
+                        amount=line.amount,
+                        unit_amount=unit_amount,
+                        quantity=line.quantity,
+                        invoice_id=invoice.id,
+                        subscription_id=line_subscription or subscription_id,
+                    )
+                )
+                paid_invoices.add(invoice.id)
+        return paid_invoices
+
+    def add_checkouts(
+        self, context: LoadMaterializationContextResponse, paid_invoices: set[str]
+    ) -> dict[str, str]:
+        """Fulfill one-time purchases and link recurring sessions to subscriptions."""
+        checkout_session_by_subscription: dict[str, str] = {}
+        for session in context.checkout_sessions:
+            if session is None:
+                continue
+
+            checkout_session_id = session.id
+            stripe_subscription_id = nested_stripe_id(session.subscription)
+            self.checkout_sessions.append(
+                CheckoutSessionMaterializedRecord(
+                    stripe_checkout_session_id=checkout_session_id,
+                    stripe_payment_intent_id=nested_stripe_id(session.payment_intent),
+                    stripe_subscription_id=stripe_subscription_id,
+                    stripe_customer_id=context.stripe_customer_id,
+                    user_id=context.user_id,
+                )
+            )
+            if stripe_subscription_id:
+                checkout_session_by_subscription[stripe_subscription_id] = (
+                    checkout_session_id
+                )
+
+            if session.payment_status != "paid":
+                continue
+            terms = context.validated_prepaid_terms(session)
+            if stripe_subscription_id or session.mode != "payment":
+                continue
+            if (
+                not session.line_items
+                or session.line_items.has_more
+                or not session.line_items.data
+            ):
+                raise ValueError(f"Incomplete checkout items for {session.id}")
+            invoice_id = nested_stripe_id(session.invoice)
+            seen_checkout_lines: set[str] = set()
+            for item in session.line_items.data:
+                if item.id in seen_checkout_lines:
+                    continue
+                seen_checkout_lines.add(item.id)
+                price = item.price
+                if price is None:
+                    raise ValueError(f"Checkout item {item.id} has no price")
+
+                # An invoice supersedes Checkout for accounting, but never for fulfillment.
+                if invoice_id not in paid_invoices:
+                    self.payments.append(
+                        PaymentMaterializedRecord.from_line(
+                            context,
+                            price_id=price.id,
+                            amount=item.amount_total,
+                            unit_amount=price.unit_amount,
+                            quantity=item.quantity,
+                            invoice_id=invoice_id,
+                        )
+                    )
+                quantity = 1 if item.quantity is None else item.quantity
+                if quantity <= 0:
+                    continue
+                self.resource_access.append(
+                    ResourceAccessMaterializedRecord(
+                        started_datetime=to_datetime(session.created),
+                        is_perpetual=True,
+                        prepaid_units={terms.metered_id: terms.units}
+                        if terms
+                        else None,
+                        prorated_usage=float(quantity),
+                        stripe_price_id=price.id,
+                        stripe_product_id=nested_stripe_id(price.product),
+                        product_id=terms.product_id
+                        if terms
+                        else context.product_for(price.id),
+                        user_id=context.user_id,
+                    )
+                )
+        return checkout_session_by_subscription
+
+    def add_subscriptions(
+        self,
+        context: LoadMaterializationContextResponse,
+        checkout_session_by_subscription: dict[str, str],
+    ) -> None:
+        """Preserve plan history but issue quota only for eligible items."""
+        for payload in context.subscriptions:
+            if payload is None:
+                continue
+
+            stripe_subscription_id = payload.id
+            self.subscriptions.append(
+                SubscriptionMaterializedRecord(
+                    stripe_subscription_id=stripe_subscription_id,
+                    stripe_status=safe_stripe_status(payload.status),
+                    stripe_current_period_start=subscription_period_start(payload),
+                    stripe_current_period_end=subscription_period_end(payload),
+                    stripe_checkout_session_id=checkout_session_by_subscription.get(
+                        stripe_subscription_id
+                    ),
+                    user_id=context.user_id,
+                )
+            )
+
+            if (
+                payload.status not in (StripeStatus.ACTIVE, StripeStatus.TRIALING)
+                or not payload.items
+            ):
+                continue
+            if payload.items.has_more:
+                raise ValueError(f"Incomplete subscription items for {payload.id}")
+
+            seen_items: set[str] = set()
+            for item in payload.items.data:
+                quantity = 1 if item.quantity is None else item.quantity
+                if quantity <= 0 or item.id in seen_items:
+                    continue
+                seen_items.add(item.id)
+                price = item.price
+                # Newer schemas moved periods onto each item. Annual plans still renew quota monthly.
+                recurring = price.recurring
+                monthly = (
+                    recurring
+                    and recurring.interval == "month"
+                    and recurring.interval_count == 1
+                )
+                self.resource_access.append(
+                    ResourceAccessMaterializedRecord(
+                        started_datetime=to_datetime(
+                            getattr(item, "current_period_start", None)
+                        )
+                        or subscription_period_start(payload),
+                        quota_renews_at=(
+                            to_datetime(getattr(item, "current_period_end", None))
+                            or subscription_period_end(payload)
+                        )
+                        if monthly
+                        else None,
+                        ended_datetime=to_datetime(payload.ended_at),
+                        stripe_subscription_id=stripe_subscription_id,
+                        stripe_price_id=price.id,
+                        stripe_product_id=nested_stripe_id(price.product),
+                        product_id=context.product_for(price.id),
+                        is_trial=payload.status == StripeStatus.TRIALING,
+                        prorated_usage=float(quantity),
+                        user_id=context.user_id,
+                    )
+                )
 
 
 class MaterializeSubscriptionsResponse(BaseModel):
@@ -402,8 +569,9 @@ async def load_materialization_context(
             f"{request.stripe_customer_id}"
         )
 
+    prices = config.BILLING_MODELS.PRODUCT_PRICE
     product_prices = await db_connection.exec(
-        select(config.BILLING_MODELS.PRODUCT_PRICE)
+        select((prices.stripe_price_id, prices.product_id))
     )
 
     return LoadMaterializationContextResponse(
@@ -420,11 +588,10 @@ async def load_materialization_context(
             for obj in stripe_objects
             if obj.prepaid_terms is not None
         },
-        checkout_versions={
+        source_versions={
             obj.stripe_id: obj.last_reconciled_at
             for obj in stripe_objects
-            if obj.object_type == "checkout.session"
-            and obj.last_reconciled_at is not None
+            if obj.object_type in PROJECTION_SOURCES
         },
         invoices=[
             stripe_object.invoice
@@ -436,13 +603,7 @@ async def load_materialization_context(
             for stripe_object in stripe_objects
             if stripe_object.subscription is not None
         ],
-        product_prices=[
-            ProductPriceReference(
-                stripe_price_id=product_price.stripe_price_id,
-                product_id=str(product_price.product_id),
-            )
-            for product_price in product_prices
-        ],
+        product_ids_by_price=dict(product_prices),
     )
 
 
@@ -452,210 +613,15 @@ async def build_materialized_subscription_state(
 ) -> MaterializedSubscriptionState:
     """Derive the full replacement billing projection for one customer."""
 
-    checkout_session_by_subscription: dict[str, str] = {}
-    checkout_session_rows: list[CheckoutSessionMaterializedRecord] = []
-    subscription_rows: list[SubscriptionMaterializedRecord] = []
-    resource_rows: list[ResourceAccessMaterializedRecord] = []
-    payment_rows: list[PaymentMaterializedRecord] = []
-    product_prices_by_stripe_id = {
-        product_price.stripe_price_id: product_price
-        for product_price in context.product_prices
-    }
-
-    for payload in context.checkout_sessions:
-        if payload is None:
-            continue
-
-        checkout_session_id = payload.id
-        stripe_subscription_id = nested_stripe_id(payload.subscription)
-        checkout_session_rows.append(
-            CheckoutSessionMaterializedRecord(
-                stripe_checkout_session_id=checkout_session_id,
-                stripe_payment_intent_id=nested_stripe_id(payload.payment_intent),
-                stripe_subscription_id=stripe_subscription_id,
-                stripe_customer_id=context.stripe_customer_id,
-                user_id=context.user_id,
-            )
-        )
-        if stripe_subscription_id:
-            checkout_session_by_subscription[stripe_subscription_id] = (
-                checkout_session_id
-            )
-
-    for payload in context.subscriptions:
-        if payload is None:
-            continue
-
-        stripe_subscription_id = payload.id
-        subscription_rows.append(
-            SubscriptionMaterializedRecord(
-                stripe_subscription_id=stripe_subscription_id,
-                stripe_status=safe_stripe_status(payload.status),
-                stripe_current_period_start=subscription_period_start(payload),
-                stripe_current_period_end=subscription_period_end(payload),
-                stripe_checkout_session_id=checkout_session_by_subscription.get(
-                    stripe_subscription_id
-                ),
-                user_id=context.user_id,
-            )
-        )
-
-        ended_at = to_datetime(payload.ended_at)
-        for item in subscription_items(payload):
-            price_id = line_item_price_id(item)
-            if not price_id:
-                continue
-
-            local_price = product_prices_by_stripe_id.get(price_id)
-            if local_price is None:
-                raise ValueError(f"Local plan not found for stripe price {price_id}")
-
-            quantity = getattr(item, "quantity", None)
-            resource_rows.append(
-                ResourceAccessMaterializedRecord(
-                    started_datetime=to_datetime(
-                        getattr(item, "current_period_start", None)
-                    )
-                    or subscription_period_start(payload),
-                    ended_datetime=ended_at,
-                    stripe_subscription_id=stripe_subscription_id,
-                    stripe_price_id=price_id,
-                    stripe_product_id=line_item_product_id(item),
-                    product_id=local_price.product_id,
-                    prorated_usage=float(quantity or 1),
-                    user_id=context.user_id,
-                )
-            )
-
-    seen_payment_keys: set[tuple[str, str, str | None]] = set()
-    for payload in context.invoices:
-        if payload is None or not invoice_is_paid(payload):
-            continue
-
-        stripe_invoice_id = payload.id
-        if not isinstance(stripe_invoice_id, str):
-            continue
-
-        # `paid` and `subscription` are not available on every invoice schema
-        # version in the union, so keep those as `getattr` fallbacks.
-        stripe_subscription_id = nested_stripe_id(
-            getattr(payload, "subscription", None)
-        )
-        for line_item in payload.lines.data if payload.lines else ():
-            line_item_subscription = line_item_subscription_id(line_item)
-            price_id = line_item_price_id(line_item)
-            if not price_id:
-                continue
-
-            payment_key = ("invoice", stripe_invoice_id, price_id)
-            if payment_key in seen_payment_keys:
-                continue
-            seen_payment_keys.add(payment_key)
-
-            unit_amount = line_item_unit_amount(line_item)
-            quantity = line_item.quantity
-            if not isinstance(quantity, int) or quantity == 0:
-                quantity = 1
-
-            paid_amount = line_item.amount
-            if not isinstance(paid_amount, int):
-                paid_amount = payload.amount_paid
-            if not isinstance(paid_amount, int):
-                continue
-
-            total_price_amount = unit_amount * quantity if unit_amount else paid_amount
-            payment_rows.append(
-                PaymentMaterializedRecord(
-                    paid_amount=paid_amount,
-                    total_price_amount=total_price_amount,
-                    price_ratio=(
-                        paid_amount / total_price_amount if total_price_amount else 1.0
-                    ),
-                    stripe_subscription_id=(
-                        line_item_subscription or stripe_subscription_id
-                    ),
-                    stripe_customer_id=context.stripe_customer_id,
-                    stripe_price_id=price_id,
-                    stripe_invoice_id=stripe_invoice_id,
-                    user_id=context.user_id,
-                )
-            )
-
-    for payload in context.checkout_sessions:
-        if payload is None or payload.payment_status != "paid":
-            continue
-        terms = context.validated_prepaid_terms(payload)
-        if nested_stripe_id(payload.subscription):
-            continue
-
-        stripe_checkout_session_id = payload.id
-        stripe_invoice_id = nested_stripe_id(payload.invoice)
-        for line_item in payload.line_items.data if payload.line_items else ():
-            price_id = line_item_price_id(line_item)
-            if not price_id:
-                continue
-
-            offer = terms or product_prices_by_stripe_id.get(price_id)
-            if offer is None:
-                raise ValueError(f"Local plan not found for stripe price {price_id}")
-
-            payment_key = ("checkout", stripe_checkout_session_id, price_id)
-            if payment_key not in seen_payment_keys:
-                seen_payment_keys.add(payment_key)
-
-                unit_amount = line_item_unit_amount(line_item)
-                quantity = line_item.quantity
-                if not isinstance(quantity, int) or quantity == 0:
-                    quantity = 1
-
-                paid_amount = line_item.amount_subtotal
-                if not isinstance(paid_amount, int):
-                    paid_amount = unit_amount * quantity if unit_amount else None
-                if isinstance(paid_amount, int):
-                    total_price_amount = (
-                        unit_amount * quantity if unit_amount else paid_amount
-                    )
-                    payment_rows.append(
-                        PaymentMaterializedRecord(
-                            paid_amount=paid_amount,
-                            total_price_amount=total_price_amount,
-                            price_ratio=(
-                                paid_amount / total_price_amount
-                                if total_price_amount
-                                else 1.0
-                            ),
-                            stripe_subscription_id=None,
-                            stripe_customer_id=context.stripe_customer_id,
-                            stripe_price_id=price_id,
-                            stripe_invoice_id=stripe_invoice_id,
-                            user_id=context.user_id,
-                        )
-                    )
-
-            quantity = line_item.quantity
-            resource_rows.append(
-                ResourceAccessMaterializedRecord(
-                    started_datetime=to_datetime(payload.created),
-                    stripe_subscription_id=None,
-                    is_perpetual=True,
-                    prepaid_units={terms.metered_id: terms.units} if terms else None,
-                    prorated_usage=float(quantity or 1),
-                    stripe_price_id=price_id,
-                    stripe_product_id=line_item_product_id(line_item),
-                    product_id=offer.product_id,
-                    user_id=context.user_id,
-                )
-            )
-
-    return MaterializedSubscriptionState(
+    state = MaterializedSubscriptionState(
         stripe_customer_id=context.stripe_customer_id,
         user_id=context.user_id,
-        checkout_versions=context.checkout_versions,
-        checkout_sessions=checkout_session_rows,
-        subscriptions=subscription_rows,
-        resource_access=resource_rows,
-        payments=payment_rows,
+        source_versions=context.source_versions,
     )
+    paid_invoices = state.add_invoices(context)
+    checkout_sessions = state.add_checkouts(context, paid_invoices)
+    state.add_subscriptions(context, checkout_sessions)
+    return state
 
 
 @action
@@ -671,7 +637,7 @@ async def persist_materialized_subscription_state(
     would serialize the writes but still let the older result win.
 
     1. Lock the user and verify the Stripe customer link.
-    2. Compare the checkout timestamps used to build this result with the
+    2. Compare the source timestamps used to build this result with the
        current mirror. If they differ, rebuild under the lock.
     3. Replace the Stripe projections and mark the customer clean in one
        transaction. Keep local grants, refill receipts and usage intact.
@@ -707,16 +673,41 @@ async def persist_materialized_subscription_state(
         if not user.stripe_customer_id:
             user.stripe_customer_id = state.stripe_customer_id
             await db_connection.update([user])
-        # An older workflow can acquire the lock after a newer worker credited a pack.
+        # Lock the same customer row as snapshot writers until the replacement commits.
+        await db_connection.upsert(
+            [projection_state],
+            conflict_fields=(
+                config.BILLING_MODELS.PROJECTION_STATE.stripe_customer_id,
+            ),
+            update_fields=(
+                config.BILLING_MODELS.PROJECTION_STATE.internal_user_id,
+                config.BILLING_MODELS.PROJECTION_STATE.projection_status,
+                config.BILLING_MODELS.PROJECTION_STATE.dirty_since,
+                config.BILLING_MODELS.PROJECTION_STATE.last_projected_at,
+                config.BILLING_MODELS.PROJECTION_STATE.next_project_at,
+                config.BILLING_MODELS.PROJECTION_STATE.locked_at,
+                config.BILLING_MODELS.PROJECTION_STATE.retry_count,
+                config.BILLING_MODELS.PROJECTION_STATE.last_error,
+                config.BILLING_MODELS.PROJECTION_STATE.updated_at,
+            ),
+        )
+
         mirror = config.BILLING_MODELS.STRIPE_OBJECT
-        versions = await db_connection.exec(
-            select((mirror.stripe_id, mirror.last_reconciled_at)).where(
+        sources = await db_connection.exec(
+            select(
+                (mirror.stripe_id, mirror.last_reconciled_at, mirror.sync_status)
+            ).where(
                 mirror.stripe_customer_id == state.stripe_customer_id,
-                mirror.object_type == "checkout.session",
-                column(mirror.last_reconciled_at).is_not(None),
+                or_(
+                    column(mirror.object_type).in_(PROJECTION_SOURCES),
+                    mirror.sync_status != SyncStatus.CLEAN,
+                ),
             )
         )
-        if dict(versions) != state.checkout_versions:
+        versions = {key: timestamp for key, timestamp, _ in sources}
+        if versions != state.source_versions or any(
+            status != SyncStatus.CLEAN for _, _, status in sources
+        ):
             context = await load_materialization_context(
                 MaterializeSubscriptionsRequest(
                     stripe_customer_id=state.stripe_customer_id,
@@ -785,24 +776,6 @@ async def persist_materialized_subscription_state(
                     for payment in state.payments
                 ]
             )
-
-        await db_connection.upsert(
-            [projection_state],
-            conflict_fields=(
-                config.BILLING_MODELS.PROJECTION_STATE.stripe_customer_id,
-            ),
-            update_fields=(
-                config.BILLING_MODELS.PROJECTION_STATE.internal_user_id,
-                config.BILLING_MODELS.PROJECTION_STATE.projection_status,
-                config.BILLING_MODELS.PROJECTION_STATE.dirty_since,
-                config.BILLING_MODELS.PROJECTION_STATE.last_projected_at,
-                config.BILLING_MODELS.PROJECTION_STATE.next_project_at,
-                config.BILLING_MODELS.PROJECTION_STATE.locked_at,
-                config.BILLING_MODELS.PROJECTION_STATE.retry_count,
-                config.BILLING_MODELS.PROJECTION_STATE.last_error,
-                config.BILLING_MODELS.PROJECTION_STATE.updated_at,
-            ),
-        )
 
     return MaterializeSubscriptionsResponse(
         stripe_customer_id=state.stripe_customer_id,

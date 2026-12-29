@@ -211,6 +211,28 @@ billing-sync down
 stripe-sync materialize
 ```
 
+### Upgrade existing billing tables
+
+Before deploying the new app and workers, migrate your concrete Iceaxe
+tables. Use your application's table names and backfill existing rows.
+
+| Model | Column | PostgreSQL type | Backfill |
+| --- | --- | --- | --- |
+| `ProductPrice` | `is_current` | `boolean NOT NULL` | `true` |
+| `ResourceAccess` | `is_trial` | `boolean NOT NULL` | `false` |
+| `ResourceAccess` | `quota_renews_at` | `timestamptz` | `NULL` |
+
+Pause old workers during the upgrade. Preview and sync the catalog with
+`billing-sync up --dry-run` and `billing-sync up`. Run `billing-sync down`
+to import historical prices, then `stripe-sync materialize` to rebuild
+access and payments with the new workers. Wait for those jobs to finish
+before serving purchases and quota checks. Keep the usage ledger intact.
+
+Checkout needs exactly one current Stripe price per offer. If sync reports
+multiple matches, resolve the duplicate active prices in Stripe and sync
+again. Keep old mappings for replay. If a historical price lacks billing
+metadata, restore its mapping from your records with `is_current=False`.
+
 ### Queue subscription rebuilds
 
 `stripe-sync materialize` submits one Waymark workflow per linked user.

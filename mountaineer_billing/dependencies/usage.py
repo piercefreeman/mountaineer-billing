@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 
 from fastapi import Depends
-from iceaxe import DBConnection, and_, func, or_, select
+from iceaxe import DBConnection, and_, column, func, or_, select
 from iceaxe.mountaineer import DatabaseDependencies
 
 from mountaineer.dependencies import CoreDependencies
@@ -11,7 +11,10 @@ from mountaineer_auth import AuthDependencies
 
 from mountaineer_billing import models
 from mountaineer_billing.config import BillingConfig
-from mountaineer_billing.dependencies.allocation import get_user_resources
+from mountaineer_billing.dependencies.allocation import (
+    allocations_for,
+    get_user_resources,
+)
 from mountaineer_billing.products import (
     MeteredIDBase,
     RollupType,
@@ -41,17 +44,31 @@ def cycle_usage_filter(
     usage = config.BILLING_MODELS.METERED_USAGE
     windows = []
     for resource in resources:
-        start = resource.started_datetime
-        if resource.is_perpetual or start is None:
+        if resource.is_perpetual:
             continue
+        meters = [meter for meter, _ in allocations_for(config, resource)]
+        if not meters:
+            continue
+        applies = column(usage.metered_id).in_(meters)
+        start = resource.started_datetime
         end = resource.ended_datetime
-        if end is None:
-            # Open-ended plans refresh monthly on the original billing day.
-            windows.append(usage.metered_date >= closest_billing_start(start).date())
+        if start is None:
+            # No known renewal date. Never silently forgive all variable usage.
+            windows.append(applies)
+        elif end is None:
+            renewal = resource.quota_renews_at
+            # A February 28 start can run through March 31. Keep the actual item period.
+            if renewal and datetime.now(UTC) < renewal:
+                cutoff = start.date()
+            else:
+                cutoff = closest_billing_start(renewal or start).date()
+            windows.append(and_(applies, usage.metered_date >= cutoff))
         else:
             windows.append(
                 and_(
-                    usage.metered_date >= start.date(), usage.metered_date <= end.date()
+                    applies,
+                    usage.metered_date >= start.date(),
+                    usage.metered_date <= end.date(),
                 )
             )
     return or_(usage.is_perpetual == True, *windows)  # noqa: E712

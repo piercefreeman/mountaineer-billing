@@ -34,6 +34,7 @@ from mountaineer_billing.models import (
 from mountaineer_billing.prepaid import Prepaid as Prepaid
 from mountaineer_billing.products import (
     CountDownMeteredAllocation as CountDownMeteredAllocation,
+    CurrencyCode as CurrencyCode,
     LicensedProduct as LicensedProduct,
     MeteredDefinition as MeteredDefinition,
     MeteredIDBase as MeteredIDBase,

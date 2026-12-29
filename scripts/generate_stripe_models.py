@@ -84,6 +84,7 @@ TYPE_IMPORT_CANDIDATES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "customer": (("models", "CustomerModel"), ("models", "Customer")),
     "invoice": (("models", "InvoiceModel"), ("models", "Invoice")),
+    "line_item": (("models", "LineItem"),),
     "payment_intent": (
         ("models", "PaymentIntentModel"),
         ("models", "PaymentIntent"),
@@ -101,6 +102,7 @@ TYPE_ALIAS_NAMES = {
     "checkout.session": "StripeCheckoutSessionPayload",
     "customer": "StripeCustomerPayload",
     "invoice": "StripeInvoicePayload",
+    "line_item": "StripeInvoiceLine",
     "payment_intent": "StripePaymentIntentPayload",
     "price": "StripePricePayload",
     "product": "StripeProductPayload",
@@ -599,8 +601,10 @@ def _render_types_module(
     output_dir: Path,
     revisions: list[StripeSchemaRevision],
 ) -> str:
+    object_types = ("event", *SUPPORTED_STRIPE_OBJECT_TYPES)
     imports_by_object_type: dict[str, list[StripeTypeImport]] = {}
-    for object_type in ("event", *SUPPORTED_STRIPE_OBJECT_TYPES):
+    # Invoice lines inherit their version from the invoice and need no runtime adapter.
+    for object_type in (*object_types, "line_item"):
         imports_by_object_type[object_type] = [
             _resolve_type_import(
                 output_dir=output_dir,
@@ -623,7 +627,6 @@ def _render_types_module(
         )
     ]
 
-    object_types = ("event", *SUPPORTED_STRIPE_OBJECT_TYPES)
     runtime_registry_lines = [
         "_MODEL_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {",
     ]
@@ -662,14 +665,15 @@ def _render_types_module(
         "",
     ]
 
-    for object_type in object_types:
+    for object_type, type_imports in imports_by_object_type.items():
         alias_name = TYPE_ALIAS_NAMES[object_type]
-        type_imports = imports_by_object_type[object_type]
+        members = [type_import.alias_name for type_import in type_imports]
+        if object_type in SUPPORTED_STRIPE_OBJECT_TYPES:
+            members.append("None")
         lines.extend(
             [
                 f"    {alias_name}: TypeAlias = (",
-                "        "
-                + " | ".join(type_import.alias_name for type_import in type_imports),
+                "        " + " | ".join(members),
                 "    )",
                 "",
             ]
@@ -722,6 +726,11 @@ def _render_types_module(
                 f'        "{alias_name}",',
                 f"        {adapter_name},",
                 "        module_name=__name__,",
+                *(
+                    ["        nullable=True,"]
+                    if object_type in SUPPORTED_STRIPE_OBJECT_TYPES
+                    else []
+                ),
                 "    )",
                 "",
             ]

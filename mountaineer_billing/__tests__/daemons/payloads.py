@@ -246,3 +246,72 @@ def build_active_subscription(*, customer_id: str) -> SubscriptionModel:
             "status": "active",
         }
     )
+
+
+def build_unpaid_session() -> tuple[Session, str]:
+    customer_id = "cus_checkout"
+    return (
+        Session.model_validate(
+            {
+                "object": "checkout.session",
+                "id": "cs_test",
+                "automatic_tax": {"enabled": False},
+                "created": 1,
+                "custom_fields": [],
+                "custom_text": {},
+                "customer": customer_id,
+                "expires_at": 2,
+                "livemode": False,
+                "mode": "payment",
+                "payment_method_types": ["card"],
+                "payment_status": "unpaid",
+                "shipping_options": [],
+            }
+        ),
+        customer_id,
+    )
+
+
+def build_invoice_payload() -> tuple[InvoiceModel, str | None]:
+    customer_id = "cus_invoice"
+    return (
+        InvoiceModel.model_validate(
+            {
+                "object": "invoice",
+                "id": "in_test",
+                "amount_due": 100,
+                "amount_overpaid": 0,
+                "amount_paid": 100,
+                "amount_remaining": 0,
+                "amount_shipping": 0,
+                "attempt_count": 1,
+                "attempted": True,
+                "auto_advance": False,
+                "automatic_tax": {"enabled": False},
+                "collection_method": "charge_automatically",
+                "created": 1,
+                "currency": "usd",
+                "customer": customer_id,
+                "default_tax_rates": [],
+                "discounts": [],
+                "issuer": {"type": "self"},
+                "lines": {
+                    "object": "list",
+                    "data": [],
+                    "has_more": False,
+                    "url": "/v1/invoices/in_test/lines",
+                },
+                "livemode": False,
+                "payment_settings": {"payment_method_options": {}},
+                "period_end": 2,
+                "period_start": 1,
+                "post_payment_credit_notes_amount": 0,
+                "pre_payment_credit_notes_amount": 0,
+                "starting_balance": 0,
+                "status_transitions": {},
+                "subtotal": 100,
+                "total": 100,
+            }
+        ),
+        customer_id,
+    )

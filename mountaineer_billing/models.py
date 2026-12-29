@@ -37,7 +37,7 @@ app-facing billing tables.
 """
 
 from datetime import UTC, date, datetime
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 from uuid import UUID, uuid4
 
 from iceaxe import (
@@ -51,7 +51,12 @@ from iceaxe.sql_types import ColumnType
 from pydantic import BaseModel, PositiveInt
 
 from mountaineer_billing.enums import PriceBillingInterval, StripeStatus, SyncStatus
-from mountaineer_billing.products import MeteredIDBase, PriceIDBase, ProductIDBase
+from mountaineer_billing.products import (
+    CurrencyCode,
+    MeteredIDBase,
+    PriceIDBase,
+    ProductIDBase,
+)
 from mountaineer_billing.stripe.types import (
     StripeChargePayload,
     StripeCheckoutSessionPayload,
@@ -63,6 +68,9 @@ from mountaineer_billing.stripe.types import (
     StripeProductPayload,
     StripeSubscriptionPayload,
 )
+
+if TYPE_CHECKING:
+    import stripe
 
 ProductIDType = TypeVar("ProductIDType", bound=ProductIDBase)
 PriceIDType = TypeVar("PriceIDType", bound=PriceIDBase)
@@ -139,6 +147,12 @@ class ProductPrice(
     frequency: PriceBillingInterval
 
     stripe_price_id: str = Field(unique=True)
+    # Historical mappings remain available when replaying purchases at an old price.
+    is_current: bool = True
+
+    @property
+    def offer_key(self) -> tuple[ProductIDType, PriceIDType, PriceBillingInterval]:
+        return self.product_id, self.price_id, self.frequency
 
 
 #
@@ -193,7 +207,7 @@ class PrepaidTerms(BaseModel, frozen=True):
     metered_id: str
     units: PositiveInt
     amount: PositiveInt
-    currency: str
+    currency: CurrencyCode
 
     def matches_account(
         self, user_id: UUID | str | None, stripe_customer_id: str | None
@@ -378,6 +392,8 @@ class ResourceAccess(TimestampedMixin, Generic[ProductIDType], autodetect=False)
 
     stripe_subscription_id: str | None = None
     is_perpetual: bool = False
+    is_trial: bool = False
+    quota_renews_at: datetime | None = Field(default=None, postgres_config=TIMESTAMPTZ)
     prepaid_units: dict[str, int] | None = Field(default=None, is_json=True)
 
     # If a subscription ended early, we should prorate their utilization
@@ -459,7 +475,7 @@ class AutoRefill(TimestampedMixin, Generic[MeteredIDBaseType], autodetect=False)
     price_id: str
     # Snapshot the offer at consent. A catalog update cannot change the charge.
     amount: int
-    currency: str
+    currency: CurrencyCode
     units: int = Field(explicit_type=ColumnType.BIGINT)
     threshold: int = Field(explicit_type=ColumnType.BIGINT)
     setup_session_id: str | None = Field(default=None, unique=True)
@@ -473,6 +489,28 @@ class AutoRefill(TimestampedMixin, Generic[MeteredIDBaseType], autodetect=False)
     def enabled(self) -> bool:
         return self.payment_method_id is not None
 
+    def disable(self, *, failed: bool = False) -> None:
+        self.payment_method_id = None
+        self.setup_session_id = None
+        self.failed = failed
+
+    def validate_payment(
+        self, intent: "stripe.PaymentIntent", customer_id: str | None
+    ) -> None:
+        """A mismatch must leave the pending ID intact for reconciliation."""
+        if not customer_id or intent.customer != customer_id:
+            raise ValueError("Refill payment mismatch for customer")
+        if intent.amount != self.amount or intent.currency != self.currency:
+            raise ValueError("Refill payment mismatch")
+
+    def authorized_method(self, intent: "stripe.PaymentIntent") -> str:
+        if (
+            not self.payment_method_id
+            or intent.payment_method != self.payment_method_id
+        ):
+            raise ValueError("Refill payment mismatch for authorized payment method")
+        return self.payment_method_id
+
 
 class RefillPayment(CreatedAtMixin, Generic[MeteredIDBaseType], autodetect=False):
     """Units credited by one successful off-session payment."""
@@ -482,4 +520,4 @@ class RefillPayment(CreatedAtMixin, Generic[MeteredIDBaseType], autodetect=False
     stripe_payment_intent_id: str = Field(unique=True)
     units: int = Field(explicit_type=ColumnType.BIGINT)
     amount: int
-    currency: str
+    currency: CurrencyCode

@@ -130,6 +130,9 @@ def _fake_codegen_script(script_path: Path) -> None:
                 "        'class CustomerModel(BaseModel):',",
                 "        '    id: str',",
                 "        '',",
+                "        'class LineItem(BaseModel):',",
+                "        '    id: str',",
+                "        '',",
                 "        'class InvoiceModel(BaseModel):',",
                 "        '    id: str',",
                 "        '',",
@@ -184,6 +187,7 @@ def _fake_codegen_script(script_path: Path) -> None:
                 "        '    CustomerModel,',",
                 "        '    Event,',",
                 "        '    InvoiceModel,',",
+                "        '    LineItem,',",
                 "        '    PaymentIntent,',",
                 "        f'    {price_symbol},',",
                 "        '    ProductModel,',",
@@ -195,6 +199,7 @@ def _fake_codegen_script(script_path: Path) -> None:
                 "        '    \"CustomerModel\",',",
                 "        '    \"Event\",',",
                 "        '    \"InvoiceModel\",',",
+                "        '    \"LineItem\",',",
                 "        '    \"PaymentIntent\",',",
                 "        f'    \"{price_symbol}\",',",
                 "        '    \"ProductModel\",',",
@@ -349,6 +354,11 @@ def test_generate_stripe_package_writes_versioned_modules(tmp_path: Path) -> Non
         in generated_types
     )
     assert "if TYPE_CHECKING:" in generated_types
+    assert "StripeInvoiceLine: TypeAlias" in generated_types
+    assert (
+        "v2025_01_01_acacia_line_item | v2026_02_25_clover_line_item" in generated_types
+    )
+    assert "v2026_02_25_clover_invoice | None" in generated_types
     assert "_MODEL_REGISTRY" in generated_types
     assert "class LazyStripeAdapter" not in generated_types
     assert "parse_object_payload" not in generated_types
@@ -617,6 +627,7 @@ def test_generated_types_module_resolves_version_specific_models(
         class Wrapper(BaseModel):
             subscription: generated_types.StripeSubscriptionPayload
 
+        assert Wrapper(subscription=None).subscription is None
         wrapped = Wrapper(subscription=newer_subscription)
         serialized = wrapped.model_dump(mode="json")
         round_tripped = Wrapper.model_validate(serialized)

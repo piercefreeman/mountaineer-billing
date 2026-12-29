@@ -5,7 +5,12 @@ from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings
 
 from mountaineer_billing import models
-from mountaineer_billing.products import MeteredDefinition, MeteredIDBase, ProductBase
+from mountaineer_billing.products import (
+    MeteredDefinition,
+    MeteredIDBase,
+    Price,
+    ProductBase,
+)
 
 
 class BillingModels(BaseModel):
@@ -41,12 +46,26 @@ class BillingConfig(BaseSettings):
     BILLING_METERED: Mapping[MeteredIDBase, MeteredDefinition]
     BILLING_PRODUCTS: Sequence[ProductBase]
 
+    def offer(self, product_id: str, price_id: str) -> tuple[ProductBase, Price]:
+        for product in self.BILLING_PRODUCTS:
+            if product.id == product_id:
+                for price in product.prices:
+                    if price.id == price_id:
+                        return product, price
+        raise ValueError(
+            f"Product {product_id} and price {price_id} are not defined in the billing configuration"
+        )
+
     @property
     def stripe_configured(self) -> bool:
         return bool(self.STRIPE_API_KEY and self.STRIPE_WEBHOOK_SECRET)
 
     @model_validator(mode="after")
     def metered_ids_have_definitions(self) -> Self:
+        if len({product.id for product in self.BILLING_PRODUCTS}) != len(
+            self.BILLING_PRODUCTS
+        ):
+            raise ValueError("Duplicate product ID in BILLING_PRODUCTS")
         all_metered_ids = {
             metered_id
             for product in self.BILLING_PRODUCTS

@@ -18,8 +18,11 @@ from mountaineer_billing.daemons.materialize_subscriptions import (
     MaterializeSubscriptions,
     MaterializeSubscriptionsResponse,
     build_materialized_subscription_state,
+    invoice_line_price,
 )
 from mountaineer_billing.enums import StripeStatus, SyncStatus
+from mountaineer_billing.stripe.v2025_02_24_acacia.models import LineItem as AcaciaLine
+from mountaineer_billing.stripe.v2025_03_31_basil.models import LineItem as BasilLine
 from mountaineer_billing.stripe.v2026_03_25_dahlia.models import (
     InvoiceModel,
     PriceModel,
@@ -34,6 +37,43 @@ from mountaineer_billing.stripe.v2026_03_25_dahlia.models._internal import (
     Lines,
 )
 from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import Session
+
+
+def test_invoice_line_price_across_basil_transition() -> None:
+    line = dict(
+        id="il_1",
+        object="line_item",
+        amount=200,
+        currency="usd",
+        discountable=False,
+        discounts=[],
+        livemode=False,
+        metadata={},
+        period=dict(start=1, end=2),
+    )
+    legacy = dict(
+        line, proration=False, tax_amounts=[], tax_rates=[], type="invoiceitem"
+    )
+    price = build_one_time_price(
+        price_id="price_1", product_id="prod_1", unit_amount=200
+    )
+    acacia = AcaciaLine.model_validate(
+        dict(legacy, price=price.model_dump(mode="json"))
+    )
+    pricing = dict(
+        type="price_details", price_details=dict(price="price_1", product="prod_1")
+    )
+    basil = BasilLine.model_validate(
+        dict(line, pricing=dict(pricing, unit_amount_decimal="200.00"))
+    )
+    fractional = BasilLine.model_validate(
+        dict(line, pricing=dict(pricing, unit_amount_decimal="200.25"))
+    )
+
+    assert invoice_line_price(acacia) == invoice_line_price(basil) == ("price_1", 200)
+    assert invoice_line_price(fractional) == ("price_1", None)
+    assert invoice_line_price(AcaciaLine.model_validate(legacy)) == (None, None)
+    assert invoice_line_price(BasilLine.model_validate(line)) == (None, None)
 
 
 @pytest.mark.asyncio
@@ -92,7 +132,6 @@ async def test_build_materialized_subscription_state_supports_modern_invoice_sha
         checkout_sessions=[],
         invoices=[invoice],
         subscriptions=[],
-        product_prices=[],
     )
 
     state = await build_materialized_subscription_state(context)
@@ -162,7 +201,6 @@ async def test_build_materialized_subscription_state_uses_modern_unit_amount_for
         checkout_sessions=[],
         invoices=[invoice],
         subscriptions=[],
-        product_prices=[],
     )
 
     state = await build_materialized_subscription_state(context)

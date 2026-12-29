@@ -5,14 +5,21 @@ from collections.abc import Sequence
 from typing import Literal, Protocol, runtime_checkable
 
 import stripe
-from iceaxe import DBConnection, select
-from pydantic import BaseModel, field_validator, model_validator
+from iceaxe import DBConnection, column, or_, select
+from pydantic import BaseModel, model_validator
 
 from mountaineer.logging import LOGGER
 
 from mountaineer_billing.config import BillingConfig
 from mountaineer_billing.enums import PriceBillingInterval
-from mountaineer_billing.products import MeteredProduct, Price, ProductBase
+from mountaineer_billing.models import ProductPrice
+from mountaineer_billing.products import (
+    CurrencyCode,
+    MeteredProduct,
+    Price,
+    ProductBase,
+)
+from mountaineer_billing.stripe.types import StripePricePayload
 
 INTERNAL_ID_KEY = "internal_id"
 INTERNAL_PRODUCT_ID_KEY = "internal_product_id"
@@ -29,11 +36,6 @@ class SupportsToDict(Protocol):
 @runtime_checkable
 class SupportsToDictRecursive(Protocol):
     def to_dict_recursive(self) -> object: ...
-
-
-class HasPriceMappingData(Protocol):
-    id: str | None
-    metadata: dict[str, str]
 
 
 def stripe_resource_to_dict(value: object) -> object:
@@ -102,6 +104,7 @@ class RemotePrice(BaseModel):
     class RecurringDefinition(BaseModel):
         interval: RecurringInterval
         usage_type: Literal["licensed", "metered"]
+        interval_count: int = 1
 
     id: str | None = None
 
@@ -110,7 +113,7 @@ class RemotePrice(BaseModel):
     recurring: RecurringDefinition | None = None
 
     unit_amount: int | None
-    currency: str
+    currency: CurrencyCode
     metadata: dict[str, str] = {}
 
     model_config = {
@@ -121,12 +124,6 @@ class RemotePrice(BaseModel):
     @classmethod
     def normalize_stripe_price(cls, value: object) -> object:
         return stripe_resource_to_dict(value)
-
-    @field_validator("currency")
-    def requires_lowercase_currency(cls, value: str) -> str:
-        if value != value.lower():
-            raise ValueError("Currency must be lowercase")
-        return value
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RemotePrice):
@@ -149,6 +146,51 @@ class SyncDiff(BaseModel):
     prices_to_store_locally: list[tuple[ProductBase, Price, RemotePrice]] = []
 
 
+async def store_price_mappings(
+    config: BillingConfig,
+    db_connection: DBConnection,
+    mappings: Sequence[ProductPrice],
+    *,
+    full_catalog: bool = False,
+) -> int:
+    """Preserve historical IDs. Only a complete Stripe listing can retire absent offers."""
+    if not mappings and not full_catalog:
+        return 0
+    table = config.BILLING_MODELS.PRODUCT_PRICE
+    candidates = {row.stripe_price_id: row for row in mappings}
+    current_offers = {row.offer_key for row in mappings if row.is_current}
+    async with db_connection.transaction(ensure=True):
+        existing = await db_connection.exec(
+            select(table)
+            .where(
+                or_(
+                    table.is_current == True,  # noqa: E712
+                    column(table.stripe_price_id).in_(list(candidates)),
+                )
+            )
+            .for_update()
+        )
+        for row in existing:
+            candidate = candidates.get(row.stripe_price_id)
+            if candidate is not None:
+                if row.offer_key != candidate.offer_key:
+                    raise ValueError(
+                        f"Stripe price {row.stripe_price_id} is already assigned to another offer"
+                    )
+                if row.is_current == candidate.is_current:
+                    del candidates[row.stripe_price_id]
+            elif row.is_current and (full_catalog or row.offer_key in current_offers):
+                row.is_current = False
+                candidates[row.stripe_price_id] = row
+        if candidates:
+            await db_connection.upsert(
+                list(candidates.values()),
+                conflict_fields=(table.stripe_price_id,),
+                update_fields=(table.is_current,),
+            )
+        return len(candidates)
+
+
 async def upsert_price_mapping(
     *,
     config: BillingConfig,
@@ -158,61 +200,22 @@ async def upsert_price_mapping(
     stripe_price_id: str,
     db_connection: DBConnection,
 ) -> bool:
-    """
-    Ensure one local product-price mapping exists for the given logical plan.
-
-    We key our local lookup behavior by ``(product_id, price_id, frequency)`` even
-    though the database uniqueness constraint only exists on ``stripe_price_id``.
-    This helper therefore does an application-level upsert on the logical key first
-    and then falls back to a database upsert on the Stripe id to avoid duplicate
-    rows during backfills.
-    """
-
-    billing_product_price_class = config.BILLING_MODELS.PRODUCT_PRICE
-    existing_query = select(billing_product_price_class).where(
-        billing_product_price_class.product_id == product_id,
-        billing_product_price_class.price_id == price_id,
-        billing_product_price_class.frequency == frequency,
-    )
-    existing_mappings = await db_connection.exec(existing_query)
-    if existing_mappings:
-        existing_mapping = existing_mappings[0]
-        if existing_mapping.stripe_price_id == stripe_price_id:
-            return False
-
-        existing_mapping.stripe_price_id = stripe_price_id
-        await db_connection.update([existing_mapping])
-        return True
-
-    product_price = billing_product_price_class(
+    mapping = config.BILLING_MODELS.PRODUCT_PRICE(
         product_id=product_id,
         price_id=price_id,
         frequency=frequency,
         stripe_price_id=stripe_price_id,
     )
-    await db_connection.upsert(
-        [product_price],
-        conflict_fields=(billing_product_price_class.stripe_price_id,),
-        update_fields=(
-            billing_product_price_class.product_id,
-            billing_product_price_class.price_id,
-            billing_product_price_class.frequency,
-        ),
-    )
-    return True
+    return bool(await store_price_mappings(config, db_connection, [mapping]))
 
 
-async def upsert_price_mapping_from_stripe_price(
-    *,
-    config: BillingConfig,
-    remote_price: HasPriceMappingData,
-    db_connection: DBConnection,
-) -> bool:
-    stripe_price_id = remote_price.id
-    if not stripe_price_id:
+def price_mapping_from_stripe_price(
+    config: BillingConfig, remote_price: StripePricePayload
+) -> ProductPrice | None:
+    if not remote_price or not remote_price.id:
         LOGGER.warning("Skipping Stripe price without id during local mapping sync")
-        return False
-
+        return None
+    stripe_price_id = remote_price.id
     product_id = remote_price.metadata.get(INTERNAL_PRODUCT_ID_KEY)
     price_id = remote_price.metadata.get(INTERNAL_PRICE_ID_KEY)
     raw_frequency = remote_price.metadata.get(INTERNAL_FREQUENCY_KEY)
@@ -221,7 +224,7 @@ async def upsert_price_mapping_from_stripe_price(
             "Skipping Stripe price %s because billing metadata is incomplete",
             stripe_price_id,
         )
-        return False
+        return None
 
     try:
         frequency = PriceBillingInterval(raw_frequency)
@@ -231,15 +234,49 @@ async def upsert_price_mapping_from_stripe_price(
             stripe_price_id,
             raw_frequency,
         )
-        return False
+        return None
 
-    return await upsert_price_mapping(
-        config=config,
-        product_id=product_id,
-        price_id=price_id,
+    try:
+        product, price = config.offer(product_id, price_id)
+    except ValueError:
+        LOGGER.warning(
+            "Skipping Stripe price %s for an unknown local offer", stripe_price_id
+        )
+        return None
+
+    recurring = remote_price.recurring
+    if frequency == PriceBillingInterval.ONETIME:
+        matches_interval = recurring is None and remote_price.type == "one_time"
+    else:
+        matches_interval = (
+            recurring is not None
+            and recurring.interval == get_recurring_interval(frequency)
+            and recurring.interval_count == 1
+            and recurring.usage_type
+            == ("metered" if isinstance(product, MeteredProduct) else "licensed")
+        )
+    return config.BILLING_MODELS.PRODUCT_PRICE(
+        product_id=product.id,
+        price_id=price.id,
         frequency=frequency,
         stripe_price_id=stripe_price_id,
-        db_connection=db_connection,
+        is_current=remote_price.active
+        and matches_interval
+        and price.frequency == frequency
+        and price.cost == remote_price.unit_amount
+        and price.currency == remote_price.currency,
+    )
+
+
+async def upsert_price_mapping_from_stripe_price(
+    *,
+    config: BillingConfig,
+    remote_price: StripePricePayload,
+    db_connection: DBConnection,
+) -> bool:
+    mapping = price_mapping_from_stripe_price(config, remote_price)
+    return bool(
+        mapping and await store_price_mappings(config, db_connection, [mapping])
     )
 
 
@@ -363,14 +400,16 @@ class BillingSync:
                     product, price, existing_remote_product
                 )
 
-                existing_remote_price = next(
-                    (
-                        remote_price
-                        for remote_price in existing_remote_prices
-                        if remote_price == desired_remote_price
-                    ),
-                    None,
-                )
+                matches = [
+                    candidate
+                    for candidate in existing_remote_prices
+                    if candidate == desired_remote_price
+                ]
+                if len(matches) > 1:
+                    raise ValueError(
+                        f"Multiple Stripe prices match {product.id} and {price.id}"
+                    )
+                existing_remote_price = matches[0] if matches else None
 
                 if not existing_remote_price:
                     LOGGER.info(
@@ -507,6 +546,7 @@ class BillingSync:
             LOGGER.info("Updating product in Stripe: %s", product.id)
             self._update_remote_product(product, existing_remote_product)
 
+        offers = list(sync_diff.prices_to_store_locally)
         for product, price, remote_product_id in sync_diff.prices_to_create:
             if not remote_product_id:
                 remote_product_id = created_product_ids.get(product.id, "")
@@ -517,16 +557,21 @@ class BillingSync:
 
             LOGGER.info("Creating price in Stripe: %s.%s", product.id, price.id)
             remote_price = self._create_remote_price(product, price, remote_product_id)
-            await self._store_price_mapping(product, price, remote_price, db_connection)
+            offers.append((product, price, remote_price))
 
-        for product, price, remote_price in sync_diff.prices_to_store_locally:
-            LOGGER.info(
-                "Storing price mapping locally: %s.%s -> %s",
-                product.id,
-                price.id,
-                remote_price.id,
+        mappings = []
+        for product, price, remote_price in offers:
+            if not remote_price.id:
+                raise ValueError("Remote price does not have an ID")
+            mappings.append(
+                self.config.BILLING_MODELS.PRODUCT_PRICE(
+                    product_id=product.id,
+                    price_id=price.id,
+                    frequency=price.frequency,
+                    stripe_price_id=remote_price.id,
+                )
             )
-            await self._store_price_mapping(product, price, remote_price, db_connection)
+        await store_price_mappings(self.config, db_connection, mappings)
 
     def _create_remote_product(self, product: ProductBase) -> RemoteProduct:
         """Create a product in Stripe."""
@@ -585,26 +630,6 @@ class BillingSync:
         )
 
         return RemotePrice.model_validate(created_price)
-
-    async def _store_price_mapping(
-        self,
-        product: ProductBase,
-        price: Price,
-        remote_price: RemotePrice,
-        db_connection: DBConnection,
-    ) -> None:
-        """Store a price mapping in the local database."""
-        if not remote_price.id:
-            raise ValueError("Remote price does not have an ID")
-
-        await upsert_price_mapping(
-            config=self.config,
-            product_id=str(product.id),
-            price_id=str(price.id),
-            frequency=price.frequency,
-            stripe_price_id=remote_price.id,
-            db_connection=db_connection,
-        )
 
     def get_remote_products(self) -> dict[str, RemoteProduct]:
         """
@@ -681,7 +706,7 @@ class BillingSync:
             product=remote_product.id,
             recurring=remote_recurring,
             unit_amount=price.cost,
-            currency=price.currency.lower(),
+            currency=price.currency,
             metadata={
                 INTERNAL_PRODUCT_ID_KEY: str(product.id),
                 INTERNAL_PRICE_ID_KEY: str(price.id),
