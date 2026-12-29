@@ -286,11 +286,10 @@ checkout session for one or more `(product_id, price_id)` pairs from your local
 catalog.
 
 ```python
-from collections.abc import Awaitable, Callable
 from uuid import UUID
 
 from fastapi import APIRouter, Depends
-from mountaineer_billing import BillingDependencies
+from mountaineer_billing import BillingDependencies, CheckoutBuilder
 from pydantic import BaseModel
 
 from myapp.enums import PriceID, ProductID
@@ -307,9 +306,7 @@ class StartCheckoutRequest(BaseModel):
 @router.post("/billing/checkout")
 async def start_checkout(
     request: StartCheckoutRequest,
-    build_checkout: Callable[..., Awaitable[str]] = Depends(
-        BillingDependencies.checkout_builder
-    ),
+    build_checkout: CheckoutBuilder = Depends(BillingDependencies.checkout_builder),
 ) -> dict[str, str]:
     checkout_url = await build_checkout(
         operation_id=request.purchase_id,

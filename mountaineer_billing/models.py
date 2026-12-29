@@ -36,7 +36,7 @@ reconcile daemon -> dirty ``BillingProjectionState`` -> projection daemon ->
 app-facing billing tables.
 """
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any, Generic, TypeVar
 from uuid import UUID, uuid4
 
@@ -71,7 +71,7 @@ STRIPE_PAYLOAD_VERSION_FIELD = "mountaineer_billing_api_version"
 
 
 def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def payload_with_api_version(

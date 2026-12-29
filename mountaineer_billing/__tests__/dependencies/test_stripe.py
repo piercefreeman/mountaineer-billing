@@ -1,8 +1,8 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import stripe
@@ -26,7 +26,7 @@ async def test_checkout_builder(
     mock_request: Request,
     config: models.AppConfig,
     db_connection: DBConnection,
-):
+) -> None:
     # Make sure our prices have equivalent database objects with a stripe-id assigned
     product_price = models.ProductPrice(
         stripe_price_id="test_price_1",
@@ -85,6 +85,14 @@ async def test_checkout_builder(
             "metadata": {INTERNAL_USER_ID_KEY: str(user.id)}
         }
 
+        mocked_session.return_value.url = None
+        with pytest.raises(ValueError, match="Missing Stripe Checkout URL"):
+            await build_checkout(
+                products=((models.ProductID.ONEOFF_50_ITEMS, models.PriceID.DEFAULT),),
+                success_url="http://localhost:8000/success",
+                cancel_url="http://localhost:8000/cancel",
+            )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -102,11 +110,11 @@ async def test_any_subscription(
     mock_request: Request,
     user: models.User,
     db_connection: DBConnection,
-):
+) -> None:
     subscription = models.Subscription(
         stripe_subscription_id="sub_test_1",
-        stripe_current_period_start=datetime.now(timezone.utc),
-        stripe_current_period_end=datetime.now(timezone.utc),
+        stripe_current_period_start=datetime.now(UTC),
+        stripe_current_period_end=datetime.now(UTC),
         stripe_status=stripe_status,
         user_id=user.id,
     )
@@ -130,8 +138,10 @@ async def test_any_subscription(
 
 
 @pytest.mark.asyncio
-async def test_concurrent_first_checkouts_share_a_customer(config, user):
-    async def lookup():
+async def test_concurrent_first_checkouts_share_a_customer(
+    config: models.AppConfig, user: models.User
+) -> None:
+    async def lookup() -> str:
         async with new_database_session(config) as db:
             return await BillingDependencies.stripe_customer_id_for_user(
                 user.model_copy(), config, db
@@ -156,8 +166,13 @@ async def test_concurrent_first_checkouts_share_a_customer(config, user):
     ],
 )
 async def test_checkout_retries_share_a_purchase_key(
-    config, user, db_connection, product, frequency, mode
-):
+    config: models.AppConfig,
+    user: models.User,
+    db_connection: DBConnection,
+    product: models.ProductID,
+    frequency: PriceBillingInterval,
+    mode: str,
+) -> None:
     config = config.model_copy(update={"STRIPE_API_KEY": "sk_test_example"})
     price = models.PriceID.DEFAULT
     await db_connection.insert(
@@ -171,7 +186,7 @@ async def test_checkout_retries_share_a_purchase_key(
         ]
     )
 
-    async def checkout(operation_id):
+    async def checkout(operation_id: UUID) -> str:
         async with new_database_session(config) as db:
             build = BillingDependencies.checkout_builder(db, config, "cus_1", user)
             return await build(

@@ -157,7 +157,7 @@ from iceaxe.mountaineer import DatabaseDependencies
 from mountaineer import CoreDependencies
 from mountaineer_auth import AuthDependencies
 from mountaineer_billing import (
-    BillingDependencies, Prepaid, ResourceExhausted, UsageAlreadyRecorded,
+    BillingDependencies, CheckoutBuilder, Prepaid, ResourceExhausted, UsageAlreadyRecorded,
 )
 
 from myapp.config import AppConfig
@@ -203,7 +203,7 @@ worker finish. Buying a pack does not authorize future charges.
 @router.post("/buy")
 async def buy(
     purchase_id: UUID,
-    build_checkout=Depends(BillingDependencies.checkout_builder),
+    build_checkout: CheckoutBuilder = Depends(BillingDependencies.checkout_builder),
 ):
     url = await build_checkout(
         operation_id=purchase_id,
@@ -358,7 +358,10 @@ Check `GET /credits` after each action.
   then look for the event in `StripeEvent`. If it's there, check the Waymark
   workers and the user's `ResourceAccess` rows.
 - **Refill pending** — From a recovery job, run `await account.reconcile_refill()`.
-  This can confirm the existing payment again. It never creates a second one.
+  Recovery reuses the pending payment. It checks the customer, amount and
+  currency against the authorization before confirming. If the user disabled
+  refills, recovery cancels a payment still awaiting confirmation. Investigate
+  a mismatch before retrying. Leave the pending ID in place.
 - **Refill failed** — A decline or required authentication turns refills off.
   Offer a new card setup. After a temporary outage with no pending payment,
   `await account.check_refill()` can start a new charge for an enabled account

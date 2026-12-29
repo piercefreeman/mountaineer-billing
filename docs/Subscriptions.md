@@ -113,7 +113,9 @@ from iceaxe.mountaineer import DatabaseDependencies
 from mountaineer import CoreDependencies
 from mountaineer_auth import AuthDependencies
 
-from mountaineer_billing import BillingDependencies, StripeStatus, UsageAlreadyRecorded
+from mountaineer_billing import (
+    BillingDependencies, CheckoutBuilder, StripeStatus, UsageAlreadyRecorded,
+)
 from myapp.config import AppConfig
 from myapp.enums import MeteredID, PriceID, ProductID
 from myapp.models import Subscription, User
@@ -145,7 +147,7 @@ Plan = Annotated[Subscription | None, Depends(current_plan)]
 async def subscribe(
     plan: Plan,
     purchase_id: UUID,
-    build_checkout=Depends(BillingDependencies.checkout_builder),
+    build_checkout: CheckoutBuilder = Depends(BillingDependencies.checkout_builder),
 ):
     if plan:
         raise HTTPException(409, "Manage your existing subscription.")

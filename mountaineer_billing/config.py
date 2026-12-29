@@ -1,4 +1,5 @@
-from typing import Mapping, Sequence, Type
+from collections.abc import Mapping, Sequence
+from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings
@@ -8,24 +9,24 @@ from mountaineer_billing.products import MeteredDefinition, MeteredIDBase, Produ
 
 
 class BillingModels(BaseModel):
-    USER: Type[models.UserBillingMixin] = models.UserBillingMixin
-    PRODUCT_PRICE: Type[models.ProductPrice] = models.ProductPrice
-    RESOURCE_ACCESS: Type[models.ResourceAccess] = models.ResourceAccess
-    SUBSCRIPTION: Type[models.Subscription] = models.Subscription
-    METERED_USAGE: Type[models.MeteredUsage] = models.MeteredUsage
+    USER: type[models.UserBillingMixin] = models.UserBillingMixin
+    PRODUCT_PRICE: type[models.ProductPrice] = models.ProductPrice
+    RESOURCE_ACCESS: type[models.ResourceAccess] = models.ResourceAccess
+    SUBSCRIPTION: type[models.Subscription] = models.Subscription
+    METERED_USAGE: type[models.MeteredUsage] = models.MeteredUsage
     USAGE_OPERATION: type[models.UsageOperation] | None = None
     AUTO_REFILL: type[models.AutoRefill] | None = None
     REFILL_PAYMENT: type[models.RefillPayment] | None = None
-    PAYMENT: Type[models.Payment] = models.Payment
-    CHECKOUT_SESSION: Type[models.CheckoutSession] = models.CheckoutSession
-    STRIPE_EVENT: Type[models.StripeEvent] = models.StripeEvent
-    STRIPE_OBJECT: Type[models.StripeObject] = models.StripeObject
-    PROJECTION_STATE: Type[models.BillingProjectionState] = (
+    PAYMENT: type[models.Payment] = models.Payment
+    CHECKOUT_SESSION: type[models.CheckoutSession] = models.CheckoutSession
+    STRIPE_EVENT: type[models.StripeEvent] = models.StripeEvent
+    STRIPE_OBJECT: type[models.StripeObject] = models.StripeObject
+    PROJECTION_STATE: type[models.BillingProjectionState] = (
         models.BillingProjectionState
     )
 
     @model_validator(mode="after")
-    def check_refill_models(self) -> "BillingModels":
+    def check_refill_models(self) -> Self:
         if (self.AUTO_REFILL is None) != (self.REFILL_PAYMENT is None):
             raise ValueError("Configure AUTO_REFILL and REFILL_PAYMENT together")
         return self
@@ -33,32 +34,25 @@ class BillingModels(BaseModel):
 
 class BillingConfig(BaseSettings):
     STRIPE_API_KEY: str
-
-    # Used to encrypt the webhook payload that we receive and validate
-    # it came from stripe
+    # Signing secret used to verify incoming Stripe webhook payloads.
     STRIPE_WEBHOOK_SECRET: str
 
     BILLING_MODELS: BillingModels = Field(default_factory=BillingModels)
-
-    # Definition of the metadata of resources that are billed with some limits
     BILLING_METERED: Mapping[MeteredIDBase, MeteredDefinition]
-
-    # Sequence instead of list to maintain invariance if only one subclass
-    # type of product is passed
-    # https://mypy.readthedocs.io/en/stable/common_issues.html#variance
     BILLING_PRODUCTS: Sequence[ProductBase]
 
     @model_validator(mode="after")
-    def metered_ids_have_definitions(self) -> "BillingConfig":
-        all_metered_ids = set(
+    def metered_ids_have_definitions(self) -> Self:
+        all_metered_ids = {
             metered_id
             for product in self.BILLING_PRODUCTS
             for metered_id in product.get_all_metered_ids()
-        )
+        }
 
-        if all_metered_ids != set(self.BILLING_METERED):
-            missing_ids = all_metered_ids - set(self.BILLING_METERED)
-            additional_ids = set(self.BILLING_METERED) - all_metered_ids
+        configured_ids = set(self.BILLING_METERED)
+        if all_metered_ids != configured_ids:
+            missing_ids = all_metered_ids - configured_ids
+            additional_ids = configured_ids - all_metered_ids
             raise ValueError(
                 "All metered IDs in products should have definitions in BILLING_METERED\n"
                 f"Missing IDs: {missing_ids}\n"

@@ -120,7 +120,7 @@ class ProductBase(BaseModel, ABC):
     marketing_features: list[str] = []
 
     @field_validator("marketing_features")
-    def validate_marketing_features(cls, value: list[str]):
+    def validate_marketing_features(cls, value: list[str]) -> list[str]:
         # Each feature must be under 80 characters
         if any(len(feature) > 80 for feature in value):
             raise ValueError("Each feature must be under 80 characters")
@@ -149,7 +149,7 @@ class LicensedProduct(ProductBase):
     # list them here
     entitlements: list[CountDownMeteredAllocation] = []
 
-    def get_all_metered_ids(self):
+    def get_all_metered_ids(self) -> set[MeteredIDBase]:
         return {entitlement.asset for entitlement in self.entitlements}
 
 

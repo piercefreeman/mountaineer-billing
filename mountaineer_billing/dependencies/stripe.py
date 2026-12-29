@@ -1,4 +1,5 @@
-from typing import Any, Literal, cast
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import UUID
 
 import stripe
@@ -16,6 +17,10 @@ from mountaineer_billing.products import (
     PriceIDBase,
     ProductIDBase,
 )
+
+if TYPE_CHECKING:
+    from stripe.params.checkout import SessionCreateParams
+
 
 INTERNAL_USER_ID_KEY = "internal_user_id"
 
@@ -61,8 +66,8 @@ async def stripe_customer_id_for_user(
 
 
 def customer_session_authorization(
-    enabled_components: list[Literal["buy_button", "pricing_table"]],
-):
+    enabled_components: Sequence[Literal["buy_button", "pricing_table"]],
+) -> Callable[[str, BillingConfig], str]:
     """
     Create a customer session that is correctly provisioned to be used. Expires
     in 30 minutes. Use like:
@@ -90,8 +95,7 @@ def customer_session_authorization(
         config: BillingConfig = Depends(
             CoreDependencies.get_config_with_type(BillingConfig)
         ),
-    ):
-        # @pierce 03/01/2024: CustomerSession is not provided in the typeshed definitions for stripe
+    ) -> str:
         customer_session = stripe.CustomerSession.create(
             customer=stripe_customer_id,
             # Enabled components always follow the same syntax
@@ -106,6 +110,20 @@ def customer_session_authorization(
     return dependency
 
 
+class CheckoutBuilder(Protocol):
+    """Create a hosted Checkout URL for a signed-in customer."""
+
+    async def __call__(
+        self,
+        *,
+        products: Sequence[tuple[ProductIDBase, PriceIDBase]],
+        success_url: str,
+        cancel_url: str,
+        allow_promotion_codes: bool = False,
+        operation_id: UUID | None = None,
+    ) -> str: ...
+
+
 def checkout_builder(
     db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
     config: BillingConfig = Depends(
@@ -113,24 +131,20 @@ def checkout_builder(
     ),
     stripe_customer_id: str = Depends(stripe_customer_id_for_user),
     user: models.UserBillingMixin = Depends(AuthDependencies.require_valid_user),
-):
-    """
-    Build the URL for a new checkout session, given a list of product objects
-    that have been pre-selected by the user.
+) -> CheckoutBuilder:
+    """Build one-time or recurring Checkout sessions for the current user.
 
-    These products must either all be ONE_TIME products or all SUBSCRIPTION products.
-
+    Pass the same operation_id and parameters for retries of a single purchase.
     """
 
     async def build_checkout(
         *,
-        products: list[tuple[ProductIDBase, PriceIDBase]],
+        products: Sequence[tuple[ProductIDBase, PriceIDBase]],
         success_url: str,
         cancel_url: str,
         allow_promotion_codes: bool = False,
         operation_id: UUID | None = None,
-    ):
-        # Determine what the user is purchasing
+    ) -> str:
         product_price_model = config.BILLING_MODELS.PRODUCT_PRICE
         stripe_price_ids: list[str] = []
 
@@ -176,12 +190,12 @@ def checkout_builder(
         metadata = {
             INTERNAL_USER_ID_KEY: str(user.id),
         }
-        checkout_mode = (
+        checkout_mode: Literal["payment", "subscription"] = (
             "payment"
             if billing_intervals == {PriceBillingInterval.ONETIME}
             else "subscription"
         )
-        checkout_kwargs: dict[str, object] = {
+        checkout_kwargs: SessionCreateParams = {
             "customer": stripe_customer_id,
             "client_reference_id": str(user.id),
             "line_items": [
@@ -205,9 +219,9 @@ def checkout_builder(
         else:
             checkout_kwargs["subscription_data"] = {"metadata": metadata}
 
-        checkout_session = cast(Any, stripe.checkout.Session).create(
-            **checkout_kwargs,
-        )
+        checkout_session = stripe.checkout.Session.create(**checkout_kwargs)
+        if not checkout_session.url:
+            raise ValueError("Missing Stripe Checkout URL")
         return checkout_session.url
 
     return build_checkout
@@ -246,7 +260,7 @@ async def edit_checkout_link(
         CoreDependencies.get_config_with_type(BillingConfig)
     ),
     user: models.UserBillingMixin = Depends(AuthDependencies.require_valid_user),
-):
+) -> str:
     if not user.stripe_customer_id:
         raise ValueError("No stripe_customer_id linked to the current user")
 
