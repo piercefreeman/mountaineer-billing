@@ -1,4 +1,7 @@
+import asyncio
+from contextlib import asynccontextmanager
 from unittest.mock import patch
+from uuid import uuid4
 
 import asyncpg
 import pytest
@@ -10,6 +13,7 @@ from mountaineer import Depends
 from mountaineer.dependencies import get_function_dependencies
 from mountaineer_auth import AuthDependencies
 
+from mountaineer_billing import UsageAlreadyRecorded
 from mountaineer_billing.__tests__ import conf_models as models
 from mountaineer_billing.dependencies.metered import (
     CapacityAllocation,
@@ -117,6 +121,38 @@ async def test_record_metered_usage(
         assert variable_allocation[0].metered_usage == expected_variable_usage
     else:
         assert len(variable_allocation) == 0
+
+
+@pytest.mark.asyncio
+async def test_metered_retry_claims_the_whole_debit_once(config, user, db_connection):
+    meter = models.MeteredID.ITEM_GENERATION
+    operation_id = uuid4()
+
+    def spend(key):
+        dependency = record_metered_usage(meter, 8, operation_id=key)
+        return asynccontextmanager(dependency)(
+            user=user,
+            countdown_allocation={meter: CapacityAllocation(variable=5, perpetual=5)},
+            config=config,
+            db_config=config,
+        )
+
+    with pytest.raises(RuntimeError, match="abort"):
+        async with spend(operation_id):
+            raise RuntimeError("abort")
+
+    async def attempt():
+        try:
+            async with spend(operation_id):
+                return True
+        except UsageAlreadyRecorded:
+            return False
+
+    assert sorted(await asyncio.gather(attempt(), attempt())) == [False, True]
+    async with spend(uuid4()):
+        pass
+    rows = await db_connection.exec(select(models.MeteredUsage))
+    assert {row.is_perpetual: row.metered_usage for row in rows} == {False: 10, True: 6}
 
 
 class ConstraintUser(TableBase):

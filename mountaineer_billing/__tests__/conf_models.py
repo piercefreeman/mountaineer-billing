@@ -60,6 +60,10 @@ class MeteredUsage(models.MeteredUsage[MeteredID]):
     pass
 
 
+class UsageOperation(models.UsageOperation[MeteredID]):
+    pass
+
+
 class Payment(models.Payment):
     pass
 

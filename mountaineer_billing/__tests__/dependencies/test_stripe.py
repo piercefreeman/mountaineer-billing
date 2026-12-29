@@ -1,5 +1,8 @@
+import asyncio
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
+from uuid import uuid4
 
 import pytest
 import stripe
@@ -12,6 +15,7 @@ from mountaineer_auth import AuthDependencies
 
 from mountaineer_billing import dependencies as BillingDependencies
 from mountaineer_billing.__tests__ import conf_models as models
+from mountaineer_billing.dependencies.metered import new_database_session
 from mountaineer_billing.dependencies.stripe import INTERNAL_USER_ID_KEY
 from mountaineer_billing.enums import PriceBillingInterval, StripeStatus
 
@@ -127,10 +131,6 @@ async def test_any_subscription(
 
 @pytest.mark.asyncio
 async def test_concurrent_first_checkouts_share_a_customer(config, user):
-    import asyncio
-
-    from mountaineer_billing.dependencies.metered import new_database_session
-
     async def lookup():
         async with new_database_session(config) as db:
             return await BillingDependencies.stripe_customer_id_for_user(
@@ -141,3 +141,62 @@ async def test_concurrent_first_checkouts_share_a_customer(config, user):
         create.return_value = stripe.Customer.construct_from({"id": "cus_first"}, None)
         assert await asyncio.gather(lookup(), lookup()) == ["cus_first", "cus_first"]
         create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "product, frequency, mode",
+    [
+        (
+            models.ProductID.SUBSCRIPTION_GOLD,
+            PriceBillingInterval.MONTH,
+            "subscription",
+        ),
+        (models.ProductID.ONEOFF_50_ITEMS, PriceBillingInterval.ONETIME, "payment"),
+    ],
+)
+async def test_checkout_retries_share_a_purchase_key(
+    config, user, db_connection, product, frequency, mode
+):
+    config = config.model_copy(update={"STRIPE_API_KEY": "sk_test_example"})
+    price = models.PriceID.DEFAULT
+    await db_connection.insert(
+        [
+            models.ProductPrice(
+                product_id=product,
+                price_id=price,
+                frequency=frequency,
+                stripe_price_id="price_test",
+            )
+        ]
+    )
+
+    async def checkout(operation_id):
+        async with new_database_session(config) as db:
+            build = BillingDependencies.checkout_builder(db, config, "cus_1", user)
+            return await build(
+                products=[(product, price)],
+                success_url="https://example.com/success",
+                cancel_url="https://example.com/cancel",
+                operation_id=operation_id,
+            )
+
+    purchase = uuid4()
+    # Let the SDK build the outgoing requests, including the idempotency header.
+    http = Mock(spec=stripe.HTTPClient)
+    http.name = "test"
+    http.request_with_retries.return_value = (
+        '{"object":"checkout.session","id":"cs_test","url":"https://example.com"}',
+        200,
+        {},
+    )
+    with patch.object(stripe, "default_http_client", http):
+        await asyncio.gather(checkout(purchase), checkout(purchase))
+        await checkout(uuid4())
+    first, retry, separate = http.request_with_retries.call_args_list
+    assert first.args[3] == retry.args[3]
+    assert parse_qs(first.args[3])["mode"] == [mode]
+    key = first.args[2]["Idempotency-Key"]
+    assert key == f"checkout-{user.id}-{purchase}"
+    assert retry.args[2]["Idempotency-Key"] == key
+    assert separate.args[2]["Idempotency-Key"] != key

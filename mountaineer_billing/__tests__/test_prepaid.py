@@ -2,14 +2,23 @@ import asyncio
 import hmac
 import json
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+from uuid import UUID, uuid4
 
 import pytest
 import stripe
 from fastapi import Request
 from iceaxe import select
+from waymark import RetryPolicy, Workflow, action, workflow
 
-from mountaineer_billing import BillingDependencies, Prepaid, ResourceExhausted
+from mountaineer.config import get_config
+
+from mountaineer_billing import (
+    BillingDependencies,
+    Prepaid,
+    ResourceExhausted,
+    UsageAlreadyRecorded,
+)
 from mountaineer_billing.__tests__ import conf_models as models
 from mountaineer_billing.daemons.materialize_subscriptions import (
     MaterializedSubscriptionState,
@@ -88,9 +97,8 @@ async def test_concurrent_spending(config, db_connection, user):
     assert sorted(await asyncio.gather(spend(), spend())) == [0, 50]
 
 
-@pytest.fixture
-def account(config, db_connection, user, monkeypatch):
-    cfg = config.model_copy(
+def refill_config(config):
+    return config.model_copy(
         update={
             "BILLING_MODELS": config.BILLING_MODELS.model_copy(
                 update={
@@ -102,6 +110,11 @@ def account(config, db_connection, user, monkeypatch):
             "STRIPE_API_KEY": "sk_test_example",
         }
     )
+
+
+@pytest.fixture
+def account(config, db_connection, user, monkeypatch):
+    cfg = refill_config(config)
     monkeypatch.setattr(
         "mountaineer_billing.webhook.ReloadStripeObject.run", AsyncMock()
     )
@@ -327,4 +340,134 @@ async def test_concurrent_refills_and_rollback(account, config, user, db_connect
 
     await asyncio.gather(check(), check(), check())
     stripe.PaymentIntent.create_async.assert_awaited_once()
+    assert await account.balance() == 50
+
+
+@action
+async def bill_completed_job(user_id: str, job_id: str) -> str:
+    config = refill_config(get_config())
+    # A fixed mock ID could hide a second charge behind the unique receipt index.
+    created = intent("requires_confirmation")
+    created.id = f"pi_{uuid4().hex}"
+    paid = intent("succeeded")
+    paid.id = created.id
+    with (
+        patch.object(
+            stripe.PaymentIntent, "create_async", AsyncMock(return_value=created)
+        ),
+        patch.object(
+            stripe.PaymentIntent, "confirm_async", AsyncMock(return_value=paid)
+        ),
+    ):
+        async with new_database_session(config) as db:
+            user = await db.get(models.User, UUID(user_id))
+            credits = Prepaid(config, db, user, METER)
+            try:
+                async with credits.usage(operation_id=UUID(job_id)) as debit:
+                    debit(50)
+            except UsageAlreadyRecorded:
+                return "already recorded"
+    # Only the retry can finish the action successfully.
+    raise RuntimeError("Lost acknowledgement after commit")
+
+
+@workflow
+class BillCompletedJob(Workflow):
+    async def run(self, user_id: str, job_id: str) -> str:
+        return await self.run_action(
+            bill_completed_job(user_id, job_id),
+            retry=RetryPolicy(attempts=2, backoff_seconds=0.01),
+        )
+
+
+async def test_workflow_retry_after_commit_charges_once(account, user, db_connection):
+    await db_connection.insert([grant(user)])
+    await setup(account)
+    await deliver(account)
+    result = await BillCompletedJob().run(user_id=str(user.id), job_id=str(uuid4()))
+    assert result == "already recorded"
+
+    [usage] = await db_connection.exec(select(models.MeteredUsage))
+    [receipt] = await db_connection.exec(select(models.RefillPayment))
+    assert (usage.metered_usage, receipt.units, receipt.amount) == (50, 50, 1999)
+    assert await account.balance() == 50
+
+
+async def test_concurrent_replay_skips_work_even_after_exhaustion(
+    account, user, db_connection
+):
+    await db_connection.insert([grant(user)])
+    key = uuid4()
+
+    async def spend():
+        async with new_database_session(account.config) as db:
+            try:
+                async with Prepaid(account.config, db, user, METER).usage(
+                    operation_id=key
+                ) as debit:
+                    return debit(25)
+            except UsageAlreadyRecorded:
+                return 0
+
+    assert sorted(await asyncio.gather(spend(), spend())) == [0, 25]
+    async with account.usage(operation_id=uuid4()) as debit:
+        debit(25)
+    assert await account.balance() == 0
+    assert await spend() == 0
+
+
+async def test_prepaid_claim_rolls_back_and_is_scoped_to_user(
+    account, user, db_connection
+):
+    key = uuid4()
+    with pytest.raises(ResourceExhausted):
+        async with account.usage(operation_id=key):
+            pytest.fail("Insufficient funds")
+
+    other = models.User(email="other@example.com", hashed_password="testing")
+    await db_connection.insert([other])
+    await db_connection.insert([grant(user), grant(other)])
+    with pytest.raises(RuntimeError, match="aborted"):
+        async with account.usage(operation_id=key) as debit:
+            debit(10)
+            raise RuntimeError("aborted")
+
+    for owner in (user, other):
+        credits = Prepaid(account.config, db_connection, owner, METER)
+        async with credits.usage(operation_id=key) as debit:
+            debit(10)
+        assert await credits.balance() == 40
+
+
+async def test_keyed_usage_requires_storage(account, user, db_connection, monkeypatch):
+    await db_connection.insert([grant(user)])
+    monkeypatch.setattr(account.config.BILLING_MODELS, "USAGE_OPERATION", None)
+    with pytest.raises(ValueError, match="USAGE_OPERATION"):
+        async with account.usage(operation_id=uuid4()):
+            pytest.fail("Cannot accept a retry key without a durable table")
+    assert await account.balance() == 50
+
+
+async def test_refill_worker_crash_after_payment_before_receipt(
+    account, db_connection, monkeypatch
+):
+    await setup(account)
+    with patch.object(Prepaid, "_settle", side_effect=RuntimeError("worker stopped")):
+        with pytest.raises(RuntimeError, match="worker stopped"):
+            await deliver(account)
+    assert (await account.refill_status()).pending_intent_id == "pi_1"
+    paid = intent("succeeded")
+    monkeypatch.setattr(
+        stripe.PaymentIntent, "retrieve_async", AsyncMock(return_value=paid)
+    )
+    async with new_database_session(account.config) as db:
+        other = Prepaid(account.config, db, account.user, METER)
+        await asyncio.gather(
+            account.reconcile_refill(),
+            deliver(other, "payment_intent.succeeded", paid.to_dict()),
+        )
+    await account.check_refill()
+    stripe.PaymentIntent.create_async.assert_awaited_once()
+    stripe.PaymentIntent.confirm_async.assert_awaited_once()
+    assert len(await db_connection.exec(select(models.RefillPayment))) == 1
     assert await account.balance() == 50

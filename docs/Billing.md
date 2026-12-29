@@ -201,6 +201,10 @@ In this repo, that is stored in `MeteredUsage`. This is a debit ledger, not a
 catalog definition and not a Stripe mirror. It is the local record of product
 actions that have already happened.
 
+When workers can retry a job, store its [operation ID](../README.md#retry-a-billing-action-safely)
+in `UsageOperation` alongside the debit. Back up both local tables. A Stripe
+sync cannot restore which jobs have already spent quota.
+
 ### Rollup
 
 `RollupType` defines how usage should be interpreted:

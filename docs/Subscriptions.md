@@ -101,8 +101,9 @@ both `canceled` and `incomplete_expired` when looking up the current plan
 so a previous attempt cannot hide a later purchase.
 
 ```python
+from contextlib import asynccontextmanager
 from typing import Annotated
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse
@@ -112,7 +113,7 @@ from iceaxe.mountaineer import DatabaseDependencies
 from mountaineer import CoreDependencies
 from mountaineer_auth import AuthDependencies
 
-from mountaineer_billing import BillingDependencies, StripeStatus
+from mountaineer_billing import BillingDependencies, StripeStatus, UsageAlreadyRecorded
 from myapp.config import AppConfig
 from myapp.enums import MeteredID, PriceID, ProductID
 from myapp.models import Subscription, User
@@ -143,12 +144,14 @@ Plan = Annotated[Subscription | None, Depends(current_plan)]
 @router.post("/subscribe")
 async def subscribe(
     plan: Plan,
+    purchase_id: UUID,
     build_checkout=Depends(BillingDependencies.checkout_builder),
 ):
     if plan:
         raise HTTPException(409, "Manage your existing subscription.")
 
     url = await build_checkout(
+        operation_id=purchase_id,
         products=[(ProductID.PRO, PriceID.DEFAULT)],
         success_url=RETURN_URL,
         cancel_url=RETURN_URL,
@@ -156,7 +159,7 @@ async def subscribe(
     return RedirectResponse(url, status_code=303)
 ```
 
-Submitting a form to `POST /subscription/subscribe` opens hosted Checkout.
+Submitting a form to `POST /subscription/subscribe?purchase_id=<uuid>` opens hosted Checkout.
 The recurring price selects subscription mode. The helper links a Stripe
 customer to the signed-in user on their first purchase.
 
@@ -215,6 +218,10 @@ before selecting a plan.
 Check access first, then capacity, then record one unit. Replace the code
 generation below with your own work.
 
+Choose a fresh UUID for each generation request and reuse it for every
+retry of that request. The [operation table](../README.md#retry-a-billing-action-safely)
+prevents a second debit even if the first response was lost.
+
 ```python
 def require_pro(active: bool = Depends(has_pro)):
     if not active:
@@ -226,11 +233,24 @@ def require_pro(active: bool = Depends(has_pro)):
     dependencies=[
         Depends(require_pro),
         Depends(BillingDependencies.verify_capacity(METER, 1)),
-        Depends(BillingDependencies.record_metered_usage(METER, 1)),
     ],
 )
-async def generate():
-    return {"code": uuid4().hex}
+async def generate(
+    user: CurrentUser,
+    operation_id: UUID,
+    allocation=Depends(BillingDependencies.get_user_allocation_metered),
+    config: AppConfig = Depends(CoreDependencies.get_config_with_type(AppConfig)),
+):
+    record = BillingDependencies.record_metered_usage(
+        METER, 1, operation_id=operation_id
+    )
+    try:
+        async with asynccontextmanager(record)(
+            user=user, countdown_allocation=allocation, config=config, db_config=config
+        ):
+            return {"code": uuid4().hex}
+    except UsageAlreadyRecorded:
+        raise HTTPException(409, "This generation was already billed.")
 ```
 
 If the action raises, the usage dependency rolls back its debit. Leave the
@@ -283,8 +303,11 @@ async def quota_exhausted(request, exc):
 Use your app's normal CSRF protection on all three POST routes. Render
 the relevant form on the billing page.
 
+Render `{{ purchase_id }}` as a UUID once per purchase. Reuse it on retries
+of that purchase so Checkout receives the same Stripe idempotency key.
+
 ```html
-<form method="post" action="/subscription/subscribe">
+<form method="post" action="/subscription/subscribe?purchase_id={{ purchase_id }}">
   <button type="submit">Subscribe to Pro for $29.99/month</button>
 </form>
 
@@ -294,14 +317,15 @@ the relevant form on the billing page.
 ```
 
 Sign in as a new user and pay with a [Stripe test card](https://docs.stripe.com/testing).
-Use `POST /subscription/generate` to spend a unit and `GET /subscription`
+Use `POST /subscription/generate?operation_id=<uuid>` to spend a unit and `GET /subscription`
 to check the result. Allow time for webhook delivery after billing changes.
 
 | Action | Expected result |
 | --- | --- |
-| Call `POST /subscription/generate` before subscribing | HTTP 403, 0 remaining |
+| Call `POST /subscription/generate?operation_id=<uuid>` before subscribing | HTTP 403, 0 remaining |
 | Complete Checkout | `active`, 20 remaining |
 | Generate one item | 19 remaining |
+| Replay that request with the same operation ID | HTTP 409, still 19 remaining |
 | Generate 19 more, then try once more | HTTP 402 on the extra request, 0 remaining |
 | Renew successfully | 20 remaining in the new cycle |
 | Submit the subscribe form again | HTTP 409, no second Checkout session |

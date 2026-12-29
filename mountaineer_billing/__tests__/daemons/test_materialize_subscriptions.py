@@ -329,12 +329,13 @@ async def test_materialize_subscriptions_workflow_happy_path(
     )
 
     workflow = MaterializeSubscriptions()
-    response = await workflow.run(
-        stripe_customer_id=stripe_customer_id,
-        internal_user_id=user.id,
-    )
-
-    assert response == expected_response
+    # A redelivered event must replace the projection without duplicating grants.
+    for _ in range(2):
+        response = await workflow.run(
+            stripe_customer_id=stripe_customer_id,
+            internal_user_id=user.id,
+        )
+        assert response == expected_response
     checkout_sessions = await db_connection.exec(select(models.CheckoutSession))
     subscriptions = await db_connection.exec(select(models.Subscription))
     resource_access = await db_connection.exec(select(models.ResourceAccess))

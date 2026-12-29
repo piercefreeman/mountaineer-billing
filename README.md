@@ -115,6 +115,7 @@ class ProductPrice(billing_models.ProductPrice[ProductID, PriceID], TableBase): 
 class ResourceAccess(billing_models.ResourceAccess[ProductID], TableBase): ...
 class Subscription(billing_models.Subscription, TableBase): ...
 class MeteredUsage(billing_models.MeteredUsage[MeteredID], TableBase): ...
+class UsageOperation(billing_models.UsageOperation[MeteredID], TableBase): ...
 class Payment(billing_models.Payment, TableBase): ...
 class CheckoutSession(billing_models.CheckoutSession, TableBase): ...
 class StripeEvent(billing_models.StripeEvent, TableBase): ...
@@ -151,6 +152,7 @@ class AppConfig(ConfigBase, AuthConfig, BillingConfig, DatabaseConfig):
         RESOURCE_ACCESS=models.ResourceAccess,
         SUBSCRIPTION=models.Subscription,
         METERED_USAGE=models.MeteredUsage,
+        USAGE_OPERATION=models.UsageOperation,
         PAYMENT=models.Payment,
         CHECKOUT_SESSION=models.CheckoutSession,
         STRIPE_EVENT=models.StripeEvent,
@@ -285,6 +287,7 @@ catalog.
 
 ```python
 from collections.abc import Awaitable, Callable
+from uuid import UUID
 
 from fastapi import APIRouter, Depends
 from mountaineer_billing import BillingDependencies
@@ -296,6 +299,7 @@ router = APIRouter()
 
 
 class StartCheckoutRequest(BaseModel):
+    purchase_id: UUID
     product_id: ProductID
     price_id: PriceID = PriceID.DEFAULT
 
@@ -308,6 +312,7 @@ async def start_checkout(
     ),
 ) -> dict[str, str]:
     checkout_url = await build_checkout(
+        operation_id=request.purchase_id,
         products=[(request.product_id, request.price_id)],
         success_url="https://myapp.com/billing/success",
         cancel_url="https://myapp.com/billing",
@@ -315,6 +320,11 @@ async def start_checkout(
     )
     return {"checkout_url": checkout_url}
 ```
+
+Generate `purchase_id` once per purchase and reuse it with identical parameters
+on retries. The helper scopes the [Stripe idempotency key](https://docs.stripe.com/api/idempotent_requests)
+to the signed-in user. Stripe can prune keys after 24 hours. Check existing
+purchases before retrying an older checkout.
 
 If the current user does not yet have a `stripe_customer_id`,
 `checkout_builder` will create the Stripe customer before it creates the
@@ -357,15 +367,18 @@ units from the catalog. Subscription quota stays separate. Pick an integer
 unit and convert your costs into those units in the application.
 
 ```python
-from mountaineer_billing import Prepaid, ResourceExhausted
+from mountaineer_billing import Prepaid, ResourceExhausted, UsageAlreadyRecorded
 
 credits = Prepaid(config, db_connection, user, MeteredID.ITEM_GENERATION)
 remaining = await credits.balance()
 
 try:
-    async with credits.usage(minimum=1) as debit:
+    async with credits.usage(minimum=1, operation_id=job.id) as debit:
         items = await generate_items()
         charged = debit(len(items))
+except UsageAlreadyRecorded:
+    # Return the saved result for this job.
+    ...
 except ResourceExhausted:
     # Ask the user to purchase a pack before starting more work.
     ...
@@ -439,17 +452,18 @@ same `Prepaid` instance in authenticated actions or background jobs.
 
 ### Gate and bill metered actions
 
-For authenticated actions that consume quota, the normal pattern is:
+This simple example counts every successful request. For work that can be
+redelivered, use the [keyed worker example](#retry-a-billing-action-safely)
+or the [subscription route](docs/Subscriptions.md#spend-one-generation).
 
 1. Reject the request if the user is already out of capacity.
 2. Record the usage as part of the same action.
 3. Let the dependency roll back the usage record if the action body fails. This will happen automatically if you use the record_metered_usage helper.
 
 ```python
-from mountaineer import Depends
+from fastapi import APIRouter, Depends
 from mountaineer_billing import BillingDependencies
 from pydantic import BaseModel
-from waymark import action
 
 from myapp.enums import MeteredID
 
@@ -458,7 +472,10 @@ class GenerateItemRequest(BaseModel):
     prompt: str
 
 
-@action
+router = APIRouter()
+
+
+@router.post("/generate")
 async def generate_item(
     request: GenerateItemRequest,
     _: bool = Depends(
@@ -477,69 +494,49 @@ async def generate_item(
     return await actually_generate_item(request.prompt)
 ```
 
-### Bill a specific user from a worker or daemon
+### Retry a billing action safely
 
-Sometimes the action that should consume quota runs outside the current request
-context. In that case, fetch the user yourself and evaluate the billing
-dependencies with `get_function_dependencies(...)`.
+Give each billable operation a UUID **before** enqueueing the job. Reuse
+that ID on every delivery. For a job with multiple billable steps, persist
+a separate ID for each step. Pass it to `Prepaid.usage` or build the
+`record_metered_usage` dependency at execution time as shown below.
+
+Include the `UsageOperation` table and `USAGE_OPERATION` setting from
+[Getting Started](#getting-started) and apply the migration before deploying
+keyed workers. The unique account, meter and operation ID are saved in the
+same transaction as the debit. A rollback allows a retry. A committed key
+raises `UsageAlreadyRecorded` before the work runs again, even on a later
+billing date. Keep the table with the usage ledger during restores.
+
+This example records one completed action against a subscription after the
+worker has loaded the user and verified capacity.
 
 ```python
+from contextlib import asynccontextmanager
 from uuid import UUID
 
-from iceaxe import DBConnection, select
-from iceaxe.mountaineer import DatabaseDependencies
-from mountaineer import CoreDependencies, Depends, dependency_override
-from mountaineer_auth import AuthDependencies
-from mountaineer_billing import BillingDependencies, UserBillingMixin
-from pydantic import BaseModel
-from waymark import action
-
-from myapp.config import AppConfig
+from mountaineer_billing import BillingDependencies, UsageAlreadyRecorded
 from myapp.enums import MeteredID
 
 
-class BillForMeteredTypeRequest(BaseModel):
-    user_id: UUID
-    metered_id: MeteredID
-    bill_amount: int = 1
-
-
-async def get_user_from_metered_request(
-    request: BillForMeteredTypeRequest,
-    db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
-    config: AppConfig = Depends(CoreDependencies.get_config_with_type(AppConfig)),
-) -> UserBillingMixin:
-    users = await db_connection.exec(
-        select(config.BILLING_MODELS.USER).where(
-            config.BILLING_MODELS.USER.id == request.user_id
-        )
+async def bill_completed_job(config, db, user, job_id: UUID):
+    resources = await BillingDependencies.get_user_resources(config, db, user)
+    allocation = BillingDependencies.get_user_allocation_metered(config, resources)
+    record = BillingDependencies.record_metered_usage(
+        MeteredID.ITEM_GENERATION, 1, operation_id=job_id
     )
-    user = users[0] if users else None
-    if not user:
-        raise ValueError(f"Could not find user {request.user_id}")
-    return user
-
-
-@action
-@dependency_override(
-    AuthDependencies.require_valid_user,
-    get_user_from_metered_request,
-)
-async def bill_for_metered_type(
-    request: BillForMeteredTypeRequest,
-    allocate_new_capacity: bool = Depends(
-        BillingDependencies.record_metered_usage(
-            request.metered_id,
-            request.bill_amount,
-        )
-    ),
-) -> bool:
-    return allocate_new_capacity
+    try:
+        async with asynccontextmanager(record)(
+            user=user, countdown_allocation=allocation, config=config, db_config=config
+        ):
+            pass
+    except UsageAlreadyRecorded:
+        return  # The previous attempt committed. Acknowledge this delivery.
 ```
 
-We recommend a dedicated action for this kind of billing side effect because it
-keeps retries explicit and separates "do the work" from "charge quota for the
-work".
+The library stores the debit marker. Your app owns any result it needs to
+return on a replay. Calls without an operation ID count separately. A Stripe
+payment ID protects a single payment and cannot identify a retried job.
 
 ### Use hosted pricing tables or buy buttons
 

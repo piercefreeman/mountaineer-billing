@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from uuid import UUID
 
 import asyncpg
 from fastapi import Depends
@@ -17,7 +18,7 @@ from mountaineer_billing.dependencies.allocation import (
 )
 from mountaineer_billing.dependencies.usage import get_user_metered_usage
 from mountaineer_billing.exceptions import ResourceExhausted
-from mountaineer_billing.metered import metered_atomic_increase
+from mountaineer_billing.metered import claim_usage, metered_atomic_increase
 from mountaineer_billing.products import (
     MeteredIDBase,
 )
@@ -63,10 +64,15 @@ async def new_database_session(config: DatabaseConfig):
 def record_metered_usage(
     metered_id: MeteredIDBase,
     add_value: int,
+    *,
+    operation_id: UUID | None = None,
 ):
     """
     Records an initial metered usage for a user when the function is called. If the function
     call fails, we will undo the metered usage record.
+
+    For retried jobs, build the dependency per job with its stable operation_id.
+    A committed ID raises UsageAlreadyRecorded before yielding.
 
     Upsert a MeteredRecord into the database. If no record exists for the given record type
     and record date, will create a new one. Otherwise will update the current one in-place
@@ -111,10 +117,11 @@ def record_metered_usage(
                 (debit_perpetual, True),
             ]
 
-            tx = db_connection.conn.transaction()
-            await tx.start()
-
-            try:
+            async with db_connection.transaction():
+                if operation_id is not None:
+                    await claim_usage(
+                        config, db_connection, user, metered_id, operation_id
+                    )
                 for value, is_perpetual in debit_payload:
                     if value != 0:
                         await metered_atomic_increase(
@@ -128,11 +135,5 @@ def record_metered_usage(
                         )
 
                 yield True
-                await tx.commit()
-            except BaseException:
-                # Rollback our initial increase
-                await tx.rollback()
-
-                raise
 
     return dependency

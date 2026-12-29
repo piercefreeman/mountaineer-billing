@@ -64,6 +64,7 @@ def config():
             RESOURCE_ACCESS=models.ResourceAccess,
             SUBSCRIPTION=models.Subscription,
             METERED_USAGE=models.MeteredUsage,
+            USAGE_OPERATION=models.UsageOperation,
             PAYMENT=models.Payment,
             PRODUCT_PRICE=models.ProductPrice,
             CHECKOUT_SESSION=models.CheckoutSession,

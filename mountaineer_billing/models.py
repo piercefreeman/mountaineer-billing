@@ -404,6 +404,16 @@ class MeteredUsage(TimestampedMixin, Generic[MeteredIDBaseType], autodetect=Fals
     ]
 
 
+class UsageOperation(CreatedAtMixin, Generic[MeteredIDBaseType], autodetect=False):
+    """A committed debit, independent of its daily aggregate and billing period."""
+
+    user_id: UUID
+    metered_id: MeteredIDBaseType
+    operation_id: UUID
+
+    table_args = [UniqueConstraint(columns=["user_id", "metered_id", "operation_id"])]
+
+
 class AutoRefill(TimestampedMixin, Generic[MeteredIDBaseType], autodetect=False):
     """One off-session authorization per account and prepaid meter."""
 

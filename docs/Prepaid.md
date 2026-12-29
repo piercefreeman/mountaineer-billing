@@ -148,7 +148,7 @@ the server. In production, replace `RETURN_URL` with your billing page.
 
 ```python
 from typing import Annotated
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
@@ -156,7 +156,9 @@ from iceaxe import DBConnection
 from iceaxe.mountaineer import DatabaseDependencies
 from mountaineer import CoreDependencies
 from mountaineer_auth import AuthDependencies
-from mountaineer_billing import BillingDependencies, Prepaid, ResourceExhausted
+from mountaineer_billing import (
+    BillingDependencies, Prepaid, ResourceExhausted, UsageAlreadyRecorded,
+)
 
 from myapp.config import AppConfig
 from myapp.enums import CREDIT_PACK, MeteredID
@@ -193,14 +195,18 @@ async def status(account: Account):
 
 ## Buy a pack
 
-Submit a form to `POST /credits/buy`. The browser follows the 303 redirect
+Submit a form to `POST /credits/buy?purchase_id=<uuid>`. The browser follows the 303 redirect
 to Stripe Checkout. On return, refresh `GET /credits` while the webhook and
 worker finish. Buying a pack does not authorize future charges.
 
 ```python
 @router.post("/buy")
-async def buy(build_checkout=Depends(BillingDependencies.checkout_builder)):
+async def buy(
+    purchase_id: UUID,
+    build_checkout=Depends(BillingDependencies.checkout_builder),
+):
     url = await build_checkout(
+        operation_id=purchase_id,
         products=[(CREDIT_PACK.id, price.id)],
         success_url=RETURN_URL,
         cancel_url=RETURN_URL,
@@ -210,16 +216,26 @@ async def buy(build_checkout=Depends(BillingDependencies.checkout_builder)):
 
 ## Charge for work
 
-Try `POST /credits/generate?count=3`. This example generates three unique
+Try `POST /credits/generate?count=3&operation_id=<uuid>`. This example generates three unique
 codes. Replace the list comprehension with the work your app performs.
+
+Choose a fresh UUID for each generation request and reuse it for every
+retry of that request. The [operation table](../README.md#retry-a-billing-action-safely)
+prevents a second debit even if the first response was lost.
 
 ```python
 @router.post("/generate")
-async def generate(account: Account, count: Annotated[int, Query(ge=1, le=50)] = 1):
+async def generate(
+    account: Account,
+    operation_id: UUID,
+    count: Annotated[int, Query(ge=1, le=50)] = 1,
+):
     try:
-        async with account.usage(minimum=count) as debit:
+        async with account.usage(minimum=count, operation_id=operation_id) as debit:
             codes = [uuid4().hex for _ in range(count)]
             charged = debit(len(codes))
+    except UsageAlreadyRecorded:
+        raise HTTPException(409, "This generation was already billed.")
     except ResourceExhausted:
         raise HTTPException(402, "Insufficient credits. Buy a pack to continue.")
     return {"codes": codes, "charged": charged}
@@ -297,8 +313,11 @@ Start the app, sign in as a new user and use a
 [Stripe test card](https://docs.stripe.com/testing) for both hosted flows.
 A plain form works for buying a pack.
 
+Render `{{ purchase_id }}` as a UUID once per purchase. Reuse it on retries
+of that purchase so Checkout receives the same Stripe idempotency key.
+
 ```html
-<form method="post" action="/credits/buy">
+<form method="post" action="/credits/buy?purchase_id={{ purchase_id }}">
   <button type="submit">Buy 50 credits for $19.99</button>
 </form>
 ```

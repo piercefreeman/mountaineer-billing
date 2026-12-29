@@ -1,13 +1,34 @@
 from datetime import date, datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from iceaxe import DBConnection
 
 from mountaineer_billing import models
 from mountaineer_billing.config import BillingConfig
+from mountaineer_billing.exceptions import UsageAlreadyRecorded
 from mountaineer_billing.products import (
     MeteredIDBase,
 )
+
+
+async def claim_usage(
+    config: BillingConfig,
+    db: DBConnection,
+    user: models.UserBillingMixin,
+    meter: MeteredIDBase,
+    operation_id: UUID,
+) -> None:
+    """Claim once inside the debit transaction. A rollback releases the claim."""
+    table = config.BILLING_MODELS.USAGE_OPERATION
+    if table is None:
+        raise ValueError("Configure USAGE_OPERATION before passing operation_id")
+    inserted = await db.upsert(
+        [table(user_id=user.id, metered_id=meter, operation_id=operation_id)],
+        conflict_fields=(table.user_id, table.metered_id, table.operation_id),
+        returning_fields=(table.id,),
+    )
+    if not inserted:
+        raise UsageAlreadyRecorded(operation_id)
 
 
 async def metered_atomic_increase(

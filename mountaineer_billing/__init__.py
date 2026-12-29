@@ -9,7 +9,10 @@ from mountaineer_billing.enums import (
     StripeWebhookType as StripeWebhookType,
     SyncStatus as SyncStatus,
 )
-from mountaineer_billing.exceptions import ResourceExhausted as ResourceExhausted
+from mountaineer_billing.exceptions import (
+    ResourceExhausted as ResourceExhausted,
+    UsageAlreadyRecorded as UsageAlreadyRecorded,
+)
 from mountaineer_billing.models import (
     AutoRefill as AutoRefill,
     BillingProjectionState as BillingProjectionState,
@@ -22,6 +25,7 @@ from mountaineer_billing.models import (
     StripeEvent as StripeEvent,
     StripeObject as StripeObject,
     Subscription as Subscription,
+    UsageOperation as UsageOperation,
     UserBillingMixin as UserBillingMixin,
 )
 from mountaineer_billing.prepaid import Prepaid as Prepaid

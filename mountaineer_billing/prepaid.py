@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from uuid import UUID
 
 import stripe
 from iceaxe import DBConnection, func, select
@@ -20,7 +21,7 @@ from mountaineer_billing.dependencies.stripe import stripe_customer_id_for_user
 from mountaineer_billing.enums import PriceBillingInterval
 from mountaineer_billing.exceptions import ResourceExhausted
 from mountaineer_billing.logging import LOGGER
-from mountaineer_billing.metered import metered_atomic_increase
+from mountaineer_billing.metered import claim_usage, metered_atomic_increase
 from mountaineer_billing.products import (
     LicensedProduct,
     MeteredIDBase,
@@ -63,9 +64,17 @@ class Prepaid:
 
     @asynccontextmanager
     async def usage(
-        self, *, minimum: int = 1, cap_at_balance: bool = False
+        self,
+        *,
+        minimum: int = 1,
+        cap_at_balance: bool = False,
+        operation_id: UUID | None = None,
     ) -> AsyncIterator[Callable[[int], int]]:
-        """Check before work, then debit the measured units in the same transaction."""
+        """Check funds before work and debit actual usage on success.
+
+        Reusing a committed operation_id raises UsageAlreadyRecorded before
+        entering the block. Unkeyed calls each count as separate work.
+        """
         if type(minimum) is not int or minimum <= 0:
             raise ValueError("minimum must be a positive integer")
         async with self.db.transaction():
@@ -73,6 +82,10 @@ class Prepaid:
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                 f"prepaid:{self.user.id}:{self.metered_id}",
             )
+            if operation_id is not None:
+                await claim_usage(
+                    self.config, self.db, self.user, self.metered_id, operation_id
+                )
             available = await self.balance()
             if available < minimum:
                 raise ResourceExhausted(f"Insufficient {self.metered_id} credits")

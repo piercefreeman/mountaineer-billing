@@ -1,4 +1,5 @@
 from typing import Any, Literal, cast
+from uuid import UUID
 
 import stripe
 from fastapi import Depends
@@ -127,6 +128,7 @@ def checkout_builder(
         success_url: str,
         cancel_url: str,
         allow_promotion_codes: bool = False,
+        operation_id: UUID | None = None,
     ):
         # Determine what the user is purchasing
         product_price_model = config.BILLING_MODELS.PRODUCT_PRICE
@@ -196,6 +198,8 @@ def checkout_builder(
             "metadata": metadata,
             "api_key": config.STRIPE_API_KEY,
         }
+        if operation_id is not None:
+            checkout_kwargs["idempotency_key"] = f"checkout-{user.id}-{operation_id}"
         if checkout_mode == "payment":
             checkout_kwargs["payment_intent_data"] = {"metadata": metadata}
         else:

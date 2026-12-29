@@ -13,6 +13,7 @@ class BillingModels(BaseModel):
     RESOURCE_ACCESS: Type[models.ResourceAccess] = models.ResourceAccess
     SUBSCRIPTION: Type[models.Subscription] = models.Subscription
     METERED_USAGE: Type[models.MeteredUsage] = models.MeteredUsage
+    USAGE_OPERATION: type[models.UsageOperation] | None = None
     AUTO_REFILL: type[models.AutoRefill] | None = None
     REFILL_PAYMENT: type[models.RefillPayment] | None = None
     PAYMENT: Type[models.Payment] = models.Payment
