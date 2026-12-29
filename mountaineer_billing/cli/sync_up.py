@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Literal, Protocol, Sequence, runtime_checkable
+from collections.abc import Sequence
+from typing import Literal, Protocol, runtime_checkable
 
 import stripe
 from iceaxe import DBConnection, select
@@ -251,7 +252,7 @@ class BillingSync:
         webhook notification.
     """
 
-    def __init__(self, config: BillingConfig):
+    def __init__(self, config: BillingConfig) -> None:
         self.config = config
         self.pagination_limit = 50
 

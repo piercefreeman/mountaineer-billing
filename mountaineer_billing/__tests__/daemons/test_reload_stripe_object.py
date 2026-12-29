@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from importlib import import_module
-from typing import Annotated, Callable
+from collections.abc import Callable
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -10,6 +9,11 @@ from iceaxe import DBConnection, select
 from pydantic import BaseModel
 
 from mountaineer_billing.__tests__ import conf_models as models
+from mountaineer_billing.__tests__.daemons.payloads import (
+    API_VERSION,
+    build_active_subscription,
+    build_one_time_price,
+)
 from mountaineer_billing.daemons.reload_stripe_object import (
     ReloadStripeObject,
     ReloadStripeObjectResponse,
@@ -25,93 +29,58 @@ from mountaineer_billing.stripe.v2026_03_25_dahlia.models import (
     ProductModel,
     SubscriptionModel,
 )
-from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import Session
-
-API_VERSION = "2026-03-25.dahlia"
-
-
-def rebuild_versioned_model(model_type: type[BaseModel]) -> type[BaseModel]:
-    model_module = import_module(model_type.__module__)
-    internal_namespace: dict[str, object] = {}
-    module_name = model_module.__name__
-    try:
-        internal_module = import_module(f"{module_name}._internal")
-    except ModuleNotFoundError:
-        package_name, _, _ = module_name.rpartition(".")
-        internal_module = (
-            import_module(f"{package_name}._internal") if package_name else None
-        )
-    if internal_module is not None:
-        internal_namespace = dict(vars(internal_module))
-
-    model_type.model_rebuild(
-        _types_namespace={
-            "Annotated": Annotated,
-            **internal_namespace,
-            **dict(vars(model_module)),
-        },
-        force=True,
-        raise_errors=False,
-    )
-    return model_type
-
-
-for versioned_model in (
-    ChargeModel,
-    CustomerModel,
-    Event,
-    InvoiceModel,
-    PaymentIntent,
-    PriceModel,
-    ProductModel,
+from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import (
+    PaymentStatus,
     Session,
-    SubscriptionModel,
-):
-    rebuild_versioned_model(versioned_model)
+)
 
 
 def build_charge_payload() -> tuple[ChargeModel, str | None]:
     customer_id = "cus_charge"
     return (
-        ChargeModel(
-            object="charge",
-            id="ch_test",
-            created=1,
-            livemode=False,
-            amount=100,
-            amount_captured=100,
-            amount_refunded=0,
-            billing_details={},
-            captured=True,
-            currency="usd",
-            customer=customer_id,
-            disputed=False,
-            metadata={},
-            paid=True,
-            refunded=False,
-            status="succeeded",
+        ChargeModel.model_validate(
+            {
+                "object": "charge",
+                "id": "ch_test",
+                "created": 1,
+                "livemode": False,
+                "amount": 100,
+                "amount_captured": 100,
+                "amount_refunded": 0,
+                "billing_details": {},
+                "captured": True,
+                "currency": "usd",
+                "customer": customer_id,
+                "disputed": False,
+                "metadata": {},
+                "paid": True,
+                "refunded": False,
+                "status": "succeeded",
+            }
         ),
         customer_id,
     )
 
 
-def build_checkout_session_payload() -> tuple[Session, str | None]:
+def build_checkout_session_payload() -> tuple[Session, str]:
     customer_id = "cus_checkout"
     return (
-        Session(
-            object="checkout.session",
-            id="cs_test",
-            automatic_tax={"enabled": False},
-            created=1,
-            custom_fields=[],
-            custom_text={},
-            customer=customer_id,
-            expires_at=2,
-            livemode=False,
-            mode="payment",
-            payment_method_types=["card"],
-            payment_status="paid",
-            shipping_options=[],
+        Session.model_validate(
+            {
+                "object": "checkout.session",
+                "id": "cs_test",
+                "automatic_tax": {"enabled": False},
+                "created": 1,
+                "custom_fields": [],
+                "custom_text": {},
+                "customer": customer_id,
+                "expires_at": 2,
+                "livemode": False,
+                "mode": "payment",
+                "payment_method_types": ["card"],
+                "payment_status": "unpaid",
+                "shipping_options": [],
+            }
         ),
         customer_id,
     )
@@ -120,11 +89,13 @@ def build_checkout_session_payload() -> tuple[Session, str | None]:
 def build_customer_payload() -> tuple[CustomerModel, str | None]:
     customer_id = "cus_test"
     return (
-        CustomerModel(
-            object="customer",
-            id=customer_id,
-            created=1,
-            livemode=False,
+        CustomerModel.model_validate(
+            {
+                "object": "customer",
+                "id": customer_id,
+                "created": 1,
+                "livemode": False,
+            }
         ),
         customer_id,
     )
@@ -133,41 +104,43 @@ def build_customer_payload() -> tuple[CustomerModel, str | None]:
 def build_invoice_payload() -> tuple[InvoiceModel, str | None]:
     customer_id = "cus_invoice"
     return (
-        InvoiceModel(
-            object="invoice",
-            id="in_test",
-            amount_due=100,
-            amount_overpaid=0,
-            amount_paid=100,
-            amount_remaining=0,
-            amount_shipping=0,
-            attempt_count=1,
-            attempted=True,
-            auto_advance=False,
-            automatic_tax={"enabled": False},
-            collection_method="charge_automatically",
-            created=1,
-            currency="usd",
-            customer=customer_id,
-            default_tax_rates=[],
-            discounts=[],
-            issuer={"type": "self"},
-            lines={
-                "object": "list",
-                "data": [],
-                "has_more": False,
-                "url": "/v1/invoices/in_test/lines",
-            },
-            livemode=False,
-            payment_settings={"payment_method_options": {}},
-            period_end=2,
-            period_start=1,
-            post_payment_credit_notes_amount=0,
-            pre_payment_credit_notes_amount=0,
-            starting_balance=0,
-            status_transitions={},
-            subtotal=100,
-            total=100,
+        InvoiceModel.model_validate(
+            {
+                "object": "invoice",
+                "id": "in_test",
+                "amount_due": 100,
+                "amount_overpaid": 0,
+                "amount_paid": 100,
+                "amount_remaining": 0,
+                "amount_shipping": 0,
+                "attempt_count": 1,
+                "attempted": True,
+                "auto_advance": False,
+                "automatic_tax": {"enabled": False},
+                "collection_method": "charge_automatically",
+                "created": 1,
+                "currency": "usd",
+                "customer": customer_id,
+                "default_tax_rates": [],
+                "discounts": [],
+                "issuer": {"type": "self"},
+                "lines": {
+                    "object": "list",
+                    "data": [],
+                    "has_more": False,
+                    "url": "/v1/invoices/in_test/lines",
+                },
+                "livemode": False,
+                "payment_settings": {"payment_method_options": {}},
+                "period_end": 2,
+                "period_start": 1,
+                "post_payment_credit_notes_amount": 0,
+                "pre_payment_credit_notes_amount": 0,
+                "starting_balance": 0,
+                "status_transitions": {},
+                "subtotal": 100,
+                "total": 100,
+            }
         ),
         customer_id,
     )
@@ -223,49 +196,39 @@ def build_upcoming_invoice_payload(
 def build_payment_intent_payload() -> tuple[PaymentIntent, str | None]:
     customer_id = "cus_payment_intent"
     return (
-        PaymentIntent(
-            object="payment_intent",
-            id="pi_test",
-            created=1,
-            customer=customer_id,
-            livemode=False,
-            status="succeeded",
+        PaymentIntent.model_validate(
+            {
+                "object": "payment_intent",
+                "id": "pi_test",
+                "created": 1,
+                "customer": customer_id,
+                "livemode": False,
+                "status": "succeeded",
+            }
         ),
         customer_id,
     )
 
 
 def build_price_payload() -> tuple[PriceModel, str | None]:
-    return (
-        PriceModel(
-            object="price",
-            id="price_test",
-            active=True,
-            billing_scheme="per_unit",
-            created=1,
-            currency="usd",
-            livemode=False,
-            metadata={},
-            product="prod_test",
-            type="one_time",
-        ),
-        None,
-    )
+    return build_one_time_price(price_id="price_test", product_id="prod_test"), None
 
 
 def build_product_payload() -> tuple[ProductModel, str | None]:
     return (
-        ProductModel(
-            object="product",
-            id="prod_test",
-            active=True,
-            created=1,
-            images=[],
-            livemode=False,
-            marketing_features=[],
-            metadata={},
-            name="Test Product",
-            updated=2,
+        ProductModel.model_validate(
+            {
+                "object": "product",
+                "id": "prod_test",
+                "active": True,
+                "created": 1,
+                "images": [],
+                "livemode": False,
+                "marketing_features": [],
+                "metadata": {},
+                "name": "Test Product",
+                "updated": 2,
+            }
         ),
         None,
     )
@@ -273,33 +236,7 @@ def build_product_payload() -> tuple[ProductModel, str | None]:
 
 def build_subscription_payload() -> tuple[SubscriptionModel, str | None]:
     customer_id = "cus_subscription"
-    return (
-        SubscriptionModel(
-            object="subscription",
-            id="sub_test",
-            automatic_tax={"enabled": False},
-            billing_cycle_anchor=1,
-            billing_mode={"type": "flexible"},
-            cancel_at_period_end=False,
-            collection_method="charge_automatically",
-            created=1,
-            currency="usd",
-            customer=customer_id,
-            discounts=[],
-            invoice_settings={"issuer": {"type": "self"}},
-            items={
-                "object": "list",
-                "data": [],
-                "has_more": False,
-                "url": "/v1/subscription_items?subscription=sub_test",
-            },
-            livemode=False,
-            metadata={},
-            start_date=1,
-            status="active",
-        ),
-        customer_id,
-    )
+    return build_active_subscription(customer_id=customer_id), customer_id
 
 
 def build_event_model(
@@ -313,17 +250,19 @@ def build_event_model(
         if isinstance(object_model, BaseModel)
         else object_model
     )
-    return Event(
-        id=event_id,
-        object="event",
-        api_version=API_VERSION,
-        created=1,
-        data={
-            "object": object_payload,
-        },
-        livemode=False,
-        pending_webhooks=0,
-        type=event_type,
+    return Event.model_validate(
+        {
+            "id": event_id,
+            "object": "event",
+            "api_version": API_VERSION,
+            "created": 1,
+            "data": {
+                "object": object_payload,
+            },
+            "livemode": False,
+            "pending_webhooks": 0,
+            "type": event_type,
+        }
     )
 
 
@@ -392,7 +331,7 @@ async def test_reload_stripe_object_workflow_happy_path(
                 stripe_object_type=object_type,
                 stripe_customer_id=expected_customer_id,
                 livemode=False,
-                stripe_created_at=datetime.now(timezone.utc),
+                stripe_created_at=datetime.now(UTC),
                 payload=event_model.model_dump(mode="json"),
             )
         ]
@@ -455,7 +394,7 @@ async def test_reload_stripe_object_workflow_ignores_unsupported_payload(
                 stripe_object_type="payment_method",
                 stripe_customer_id="cus_payment_method",
                 livemode=False,
-                stripe_created_at=datetime.now(timezone.utc),
+                stripe_created_at=datetime.now(UTC),
                 payload=event_model.model_dump(mode="json"),
             )
         ]
@@ -504,7 +443,7 @@ async def test_reload_stripe_object_workflow_ignores_upcoming_invoice_preview(
                 stripe_object_type="invoice",
                 stripe_customer_id=customer_id,
                 livemode=False,
-                stripe_created_at=datetime.now(timezone.utc),
+                stripe_created_at=datetime.now(UTC),
                 payload=event_model.model_dump(mode="json"),
             )
         ]
@@ -520,3 +459,95 @@ async def test_reload_stripe_object_workflow_ignores_upcoming_invoice_preview(
         stripe_customer_id=None,
     )
     assert await db_connection.exec(select(models.StripeObject)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("included", ["missing", "partial", "empty"])
+async def test_paid_checkout_fetches_missing_or_partial_items(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+    user: models.User,
+    monkeypatch: pytest.MonkeyPatch,
+    included: str,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import stripe
+
+    from mountaineer_billing import Prepaid
+    from mountaineer_billing.daemons.materialize_subscriptions import (
+        MaterializeSubscriptions,
+    )
+    from mountaineer_billing.daemons.reload_stripe_object import (
+        upsert_stripe_object_snapshot,
+    )
+
+    session, customer = build_checkout_session_payload()
+    session.payment_status = PaymentStatus.paid
+    session.client_reference_id = str(user.id)
+    price = build_one_time_price(
+        price_id="price_pack", product_id="prod_pack", unit_amount=1999
+    )
+    item = dict(
+        id="li_1",
+        object="item",
+        amount_discount=0,
+        amount_subtotal=1999,
+        amount_tax=0,
+        amount_total=1999,
+        currency="usd",
+        price=price.model_dump(mode="json"),
+        quantity=1,
+    )
+    items = {
+        "object": "list",
+        "data": [item],
+        "has_more": True,
+        "url": "/v1/checkout/sessions/cs_test/line_items",
+    }
+    if included != "missing":
+        embedded = (
+            items if included == "partial" else {**items, "data": [], "has_more": False}
+        )
+        session = Session.model_validate(
+            {**session.model_dump(mode="json"), "line_items": embedded}
+        )
+    page = stripe.ListObject.construct_from(items, None)
+    next_page = AsyncMock(
+        return_value=stripe.ListObject.construct_from(
+            {**items, "data": [{**item, "id": "li_2"}], "has_more": False}, None
+        )
+    )
+    monkeypatch.setattr(stripe.ListObject, "list_async", next_page)
+    fetch = AsyncMock(return_value=page)
+    monkeypatch.setattr(stripe.checkout.Session, "list_line_items_async", fetch)
+    await db_connection.insert(
+        [
+            models.ProductPrice(
+                product_id=models.ProductID.ONEOFF_50_ITEMS,
+                price_id=models.PriceID.DEFAULT,
+                frequency=models.PriceBillingInterval.ONETIME,
+                stripe_price_id=price.id,
+            )
+        ]
+    )
+    await upsert_stripe_object_snapshot(
+        object_type="checkout.session",
+        object_payload=session,
+        livemode=False,
+        latest_event_created_at=None,
+        config=config,
+        db_connection=db_connection,
+    )
+    fetch.assert_awaited_once()
+    next_page.assert_awaited_once()
+    for _ in range(2):
+        await MaterializeSubscriptions().run(
+            stripe_customer_id=customer, internal_user_id=user.id
+        )
+        assert (
+            await Prepaid(
+                config, db_connection, user, models.MeteredID.ITEM_GENERATION
+            ).balance()
+            == 100
+        )

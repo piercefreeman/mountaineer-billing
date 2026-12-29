@@ -70,7 +70,7 @@ class IntegrationRunnerConfig(ConfigBase, AuthConfig, BillingConfig, DatabaseCon
     INTEGRATION_RUNNER_POST_CHECKOUT_POLL_INTERVAL_MS: int = 1_000
 
     @model_validator(mode="after")
-    def validate_test_stripe_key(self) -> "IntegrationRunnerConfig":
+    def validate_test_stripe_key(self) -> IntegrationRunnerConfig:
         if not self.STRIPE_API_KEY.startswith("sk_test_"):
             raise ValueError(
                 "IntegrationRunnerConfig requires STRIPE_API_KEY to start with 'sk_test_'."

@@ -1,4 +1,5 @@
 from iceaxe.mountaineer import DatabaseConfig
+from pydantic_settings import SettingsConfigDict
 
 from mountaineer import ConfigBase
 from mountaineer_auth import AuthConfig, models as auth_models
@@ -23,7 +24,7 @@ from mountaineer_billing.products import (
 
 
 class AppConfig(ConfigBase, AuthConfig, BillingConfig, DatabaseConfig):
-    pass
+    model_config = SettingsConfigDict(env_file=".env.test")
 
 
 class PriceID(PriceIDBase):
@@ -57,6 +58,10 @@ class Subscription(models.Subscription):
 
 
 class MeteredUsage(models.MeteredUsage[MeteredID]):
+    pass
+
+
+class UsageOperation(models.UsageOperation[MeteredID]):
     pass
 
 
@@ -126,3 +131,11 @@ BILLING_METERED: dict[MeteredIDBase, MeteredDefinition] = {
         usage_rollup=RollupType.AGGREGATE,
     )
 }
+
+
+class AutoRefill(models.AutoRefill[MeteredID]):
+    pass
+
+
+class RefillPayment(models.RefillPayment[MeteredID]):
+    pass

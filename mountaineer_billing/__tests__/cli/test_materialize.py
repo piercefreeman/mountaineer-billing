@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from unittest.mock import AsyncMock, Mock, call, patch
+from uuid import UUID
 
 import pytest
 from click.testing import CliRunner
@@ -79,7 +81,7 @@ async def test_materialize_users_continues_after_workflow_failure(
     async def mock_run(
         *,
         stripe_customer_id: str,
-        internal_user_id,
+        internal_user_id: UUID,
         _blocking: bool,
     ) -> None:
         if stripe_customer_id == "cus_fail":
@@ -105,7 +107,9 @@ def test_stripe_sync_materialize_command_invokes_batch_driver(
     batch_driver = Mock()
     batch_driver.materialize_users = AsyncMock(return_value=None)
 
-    async def mock_run_with_db_connection(*, config, handler):
+    async def mock_run_with_db_connection(
+        *, config: models.AppConfig, handler: Callable[[object], Awaitable[None]]
+    ) -> None:
         return await handler(fake_db_connection)
 
     with (

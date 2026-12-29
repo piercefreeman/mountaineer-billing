@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 from uuid import UUID
 
-from iceaxe import DBConnection, delete, select
+from iceaxe import DBConnection, column, delete, or_, select
 from iceaxe.mountaineer import DatabaseDependencies
 from pydantic import BaseModel, Field
 from waymark import Depend, RetryPolicy, Workflow, action, workflow
 
 from mountaineer_billing.config import BillingConfig
 from mountaineer_billing.enums import StripeStatus, SyncStatus
+from mountaineer_billing.models import UserBillingMixin
 from mountaineer_billing.stripe.types import (
     StripeCheckoutSessionPayload,
     StripeInvoicePayload,
@@ -19,11 +21,6 @@ from mountaineer_billing.stripe.types import (
 )
 
 from .reload_stripe_object import get_billing_config, to_datetime, utcnow
-
-
-@runtime_checkable
-class HasStripeData(Protocol):
-    data: list[Any]
 
 
 @runtime_checkable
@@ -49,32 +46,8 @@ def nested_stripe_id(value: object) -> str | None:
     return None
 
 
-def list_data(value: HasStripeData | None) -> list[Any]:
-    if value is None:
-        return []
-
-    return value.data
-
-
-def subscription_items(payload: StripeSubscriptionPayload) -> list[Any]:
-    if payload is None:
-        return []
-
-    return list_data(payload.items)
-
-
-def checkout_line_items(payload: StripeCheckoutSessionPayload) -> list[Any]:
-    if payload is None:
-        return []
-
-    return list_data(payload.line_items)
-
-
-def invoice_line_items(payload: StripeInvoicePayload) -> list[Any]:
-    if payload is None:
-        return []
-
-    return list_data(payload.lines)
+def subscription_items(payload: StripeSubscriptionPayload) -> Sequence[object]:
+    return payload.items.data if payload and payload.items else ()
 
 
 def line_item_price_id(payload: object) -> str | None:
@@ -544,7 +517,7 @@ async def build_materialized_subscription_state(
         stripe_subscription_id = nested_stripe_id(
             getattr(payload, "subscription", None)
         )
-        for line_item in invoice_line_items(payload):
+        for line_item in payload.lines.data if payload.lines else ():
             line_item_subscription = line_item_subscription_id(line_item)
             price_id = line_item_price_id(line_item)
             if not price_id:
@@ -556,11 +529,11 @@ async def build_materialized_subscription_state(
             seen_payment_keys.add(payment_key)
 
             unit_amount = line_item_unit_amount(line_item)
-            quantity = getattr(line_item, "quantity", None)
+            quantity = line_item.quantity
             if not isinstance(quantity, int) or quantity == 0:
                 quantity = 1
 
-            paid_amount = getattr(line_item, "amount", None)
+            paid_amount = line_item.amount
             if not isinstance(paid_amount, int):
                 paid_amount = payload.amount_paid
             if not isinstance(paid_amount, int):
@@ -592,7 +565,7 @@ async def build_materialized_subscription_state(
 
         stripe_checkout_session_id = payload.id
         stripe_invoice_id = nested_stripe_id(payload.invoice)
-        for line_item in checkout_line_items(payload):
+        for line_item in payload.line_items.data if payload.line_items else ():
             price_id = line_item_price_id(line_item)
             if not price_id:
                 continue
@@ -606,11 +579,11 @@ async def build_materialized_subscription_state(
                 seen_payment_keys.add(payment_key)
 
                 unit_amount = line_item_unit_amount(line_item)
-                quantity = getattr(line_item, "quantity", None)
+                quantity = line_item.quantity
                 if not isinstance(quantity, int) or quantity == 0:
                     quantity = 1
 
-                paid_amount = getattr(line_item, "amount_subtotal", None)
+                paid_amount = line_item.amount_subtotal
                 if not isinstance(paid_amount, int):
                     paid_amount = unit_amount * quantity if unit_amount else None
                 if isinstance(paid_amount, int):
@@ -634,7 +607,7 @@ async def build_materialized_subscription_state(
                         )
                     )
 
-            quantity = getattr(line_item, "quantity", None)
+            quantity = line_item.quantity
             resource_rows.append(
                 ResourceAccessMaterializedRecord(
                     started_datetime=to_datetime(payload.created),
@@ -666,18 +639,6 @@ async def persist_materialized_subscription_state(
 ) -> MaterializeSubscriptionsResponse:
     """Replace the persisted billing projection with the rebuilt customer state."""
 
-    user_rows = await db_connection.exec(
-        select(config.BILLING_MODELS.USER).where(
-            config.BILLING_MODELS.USER.id == state.user_id
-        )
-    )
-    if not user_rows:
-        raise ValueError(f"User {state.user_id} was not found")
-    user = user_rows[0]
-
-    if user.stripe_customer_id != state.stripe_customer_id:
-        user.stripe_customer_id = state.stripe_customer_id
-
     now = utcnow()
     projection_state = config.BILLING_MODELS.PROJECTION_STATE(
         stripe_customer_id=state.stripe_customer_id,
@@ -693,10 +654,30 @@ async def persist_materialized_subscription_state(
     )
 
     async with db_connection.transaction():
-        await db_connection.update([user])
+        users = config.BILLING_MODELS.USER
+        rows = await db_connection.exec(
+            select(users).where(users.id == state.user_id).for_update()
+        )
+        if not rows:
+            raise ValueError(f"User {state.user_id} was not found")
+        user = rows[0]
+        if (
+            user.stripe_customer_id
+            and user.stripe_customer_id != state.stripe_customer_id
+        ):
+            raise ValueError("Stripe customer does not match the linked user")
+        if not user.stripe_customer_id:
+            user.stripe_customer_id = state.stripe_customer_id
+            await db_connection.update([user])
+        # Rebuild only Stripe projections. Local grants have no Stripe provenance.
+        resource = config.BILLING_MODELS.RESOURCE_ACCESS
         await db_connection.exec(
-            delete(config.BILLING_MODELS.RESOURCE_ACCESS).where(
-                config.BILLING_MODELS.RESOURCE_ACCESS.user_id == state.user_id
+            delete(resource).where(
+                resource.user_id == state.user_id,
+                or_(
+                    column(resource.stripe_subscription_id).is_not(None),
+                    column(resource.stripe_price_id).is_not(None),
+                ),
             )
         )
         await db_connection.exec(
@@ -782,7 +763,7 @@ async def find_user_for_customer(
     internal_user_id: UUID | None,
     config: BillingConfig,
     db_connection: DBConnection,
-) -> Any | None:
+) -> UserBillingMixin | None:
     if internal_user_id:
         users = await db_connection.exec(
             select(config.BILLING_MODELS.USER).where(

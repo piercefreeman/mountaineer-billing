@@ -201,6 +201,10 @@ In this repo, that is stored in `MeteredUsage`. This is a debit ledger, not a
 catalog definition and not a Stripe mirror. It is the local record of product
 actions that have already happened.
 
+When workers can retry a job, store its [operation ID](../README.md#retry-a-billing-action-safely)
+in `UsageOperation` alongside the debit. Back up both local tables. A Stripe
+sync cannot restore which jobs have already spent quota.
+
 ### Rollup
 
 `RollupType` defines how usage should be interpreted:
@@ -215,27 +219,48 @@ This maps well to how users think:
 
 ## Renewable Quota vs Reserve Credits
 
-One of the more useful concepts in this repo is the split between variable and
-perpetual capacity.
+`CapacityAllocation` tracks two balances for each meter. Subscription quota
+(`variable`) can renew each cycle. Purchased credits (`perpetual`) carry over.
 
-- Variable capacity is quota that effectively refreshes with a billing cycle.
-  Subscription plans usually feel like this.
-- Perpetual capacity is quota that does not reset. One-time top-ups and credit
-  packs usually feel like this.
+With `CURRENT_CYCLE`, `record_metered_usage` spends the remaining subscription
+quota first, then draws from purchased credits. For example, if a plan includes
+20 generations and a user buys 50 extra, three jobs of 7 generations each
+consume all 20 included generations and 1 purchased credit. At renewal, the user
+has 20 included generations and 49 purchased credits.
 
-The dependency layer reflects that distinction through `CapacityAllocation`.
+The recorder serializes this split per user and meter, including concurrent
+jobs. It records overages as variable usage. Use `verify_capacity` to check
+quota before work, or `Prepaid.usage` to enforce a hard limit on purchased
+credits inside the debit transaction.
 
-This produces a user-facing behavior that usually feels right: when usage is
-recorded, the system debits subscription quota before it debits one-time reserve
-credits. In other words, the monthly allowance gets used first, and the
-permanent top-up only starts shrinking after the renewable quota is exhausted.
+## Monthly subscriptions
 
-That is not just an implementation detail. It is a product decision encoded in
-the billing model:
+In the [subscription walkthrough](Subscriptions.md), Pro costs $29.99 per
+month and includes 20 generations. The price interval tells Stripe when to
+bill. The meter's `CURRENT_CYCLE` setting counts usage for the current cycle,
+so the next month starts with 20 generations regardless of how many went
+unused.
 
-- users expect their included monthly quota to be consumed first
-- users expect paid top-ups to act like overflow protection, not to disappear
-  while their plan quota is still sitting unused
+The app checks both the subscription status and the matching Pro entitlement
+before allowing generation. Customers can still reach the billing portal to
+update a payment method when their subscription is past due.
+
+## Prepaid credits
+
+If an action should spend only purchased credits, use
+[`Prepaid`](Prepaid.md) consistently for that meter. A new account starts
+at zero. Buying a 50-credit pack adds 50 permanent units. Spending 12 leaves
+38, even if the account also has a monthly allowance. The monthly allowance
+stays untouched.
+
+`Prepaid.balance()` adds the permanent grants in `ResourceAccess` and the
+settled units in `RefillPayment`, then subtracts permanent `MeteredUsage`.
+The displayed balance has a floor of zero. A pending payment adds nothing.
+
+Auto-refill is optional. `AutoRefill` stores the user's authorization and
+agreed terms for the meter. A successful refill creates one `RefillPayment`
+per payment intent. Back up both tables along with usage and any local
+grants. Rebuilding Stripe projections alone cannot restore this state.
 
 ## Why The App Reads Projections Instead Of Stripe
 

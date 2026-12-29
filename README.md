@@ -2,6 +2,11 @@
 
 This plugin provides common support for webapps that need to charge for services.
 
+- [Set up monthly subscriptions](docs/Subscriptions.md) with a recurring
+  price, included usage and a customer portal for managing the plan.
+- [Set up prepaid credits](docs/Prepaid.md) with one-time packs,
+  per-item charges and optional automatic refills.
+
 ## Getting Started
 
 Your app owns the concrete database tables and config, while
@@ -15,7 +20,7 @@ logic. The examples below assume you are already using `mountaineer`,
 uv add mountaineer-billing
 ```
 
-2. Define your billing ids and local product catalog:
+2. Define your billing IDs and local product catalog in `myapp/enums.py`.
 
 ```python
 from mountaineer_billing import (
@@ -44,6 +49,24 @@ class MeteredID(MeteredIDBase):
     ITEM_GENERATION = "ITEM_GENERATION"
 
 
+CREDIT_PACK = LicensedProduct(
+    id=ProductID.CREDIT_PACK,
+    name="50 Credits",
+    entitlements=[
+        CountDownMeteredAllocation(
+            asset=MeteredID.ITEM_GENERATION,
+            quantity=50,
+        ),
+    ],
+    prices=[
+        Price(
+            id=PriceID.DEFAULT,
+            cost=1999,
+            frequency=PriceBillingInterval.ONETIME,
+        )
+    ],
+)
+
 BILLING_PRODUCTS = [
     LicensedProduct(
         id=ProductID.PRO,
@@ -62,23 +85,7 @@ BILLING_PRODUCTS = [
             )
         ],
     ),
-    LicensedProduct(
-        id=ProductID.CREDIT_PACK,
-        name="50 Credits",
-        entitlements=[
-            CountDownMeteredAllocation(
-                asset=MeteredID.ITEM_GENERATION,
-                quantity=50,
-            ),
-        ],
-        prices=[
-            Price(
-                id=PriceID.DEFAULT,
-                cost=1999,
-                frequency=PriceBillingInterval.ONETIME,
-            )
-        ],
-    ),
+    CREDIT_PACK,
 ]
 
 BILLING_METERED: dict[MeteredIDBase, MeteredDefinition] = {
@@ -88,15 +95,16 @@ BILLING_METERED: dict[MeteredIDBase, MeteredDefinition] = {
 }
 ```
 
-3. Add concrete billing tables to your app. Your user model should mix in
+3. Add the tables in `myapp/models.py`. Your user model should mix in
    `UserBillingMixin`, and you should subclass each billing table so Iceaxe can
-   manage them in your normal migration flow:
+   manage them in your normal migration flow.
 
 ```python
 from iceaxe import TableBase
 from mountaineer_auth import models as auth_models
 
 from mountaineer_billing import models as billing_models
+from myapp.enums import MeteredID, PriceID, ProductID
 
 # User additions
 class User(billing_models.UserBillingMixin, auth_models.UserAuthMixin, TableBase): ...
@@ -107,6 +115,7 @@ class ProductPrice(billing_models.ProductPrice[ProductID, PriceID], TableBase): 
 class ResourceAccess(billing_models.ResourceAccess[ProductID], TableBase): ...
 class Subscription(billing_models.Subscription, TableBase): ...
 class MeteredUsage(billing_models.MeteredUsage[MeteredID], TableBase): ...
+class UsageOperation(billing_models.UsageOperation[MeteredID], TableBase): ...
 class Payment(billing_models.Payment, TableBase): ...
 class CheckoutSession(billing_models.CheckoutSession, TableBase): ...
 class StripeEvent(billing_models.StripeEvent, TableBase): ...
@@ -114,36 +123,48 @@ class StripeObject(billing_models.StripeObject, TableBase): ...
 class BillingProjectionState(billing_models.BillingProjectionState, TableBase): ...
 ```
 
-4. Compose your app config and point `BillingConfig` at those concrete types:
+4. In `myapp/config.py`, point the auth and billing settings at your tables.
 
 ```python
+from collections.abc import Mapping, Sequence
+
 from iceaxe.mountaineer import DatabaseConfig
 from mountaineer import ConfigBase
 from mountaineer_auth import AuthConfig
+from mountaineer_billing import (
+    BillingConfig,
+    BillingModels,
+    MeteredDefinition,
+    MeteredIDBase,
+    ProductBase,
+)
 
-from mountaineer_billing import BillingConfig, BillingModels, models as billing_models
+from myapp import enums, models
 
 
 class AppConfig(ConfigBase, AuthConfig, BillingConfig, DatabaseConfig):
-    STRIPE_API_KEY: str
-    STRIPE_WEBHOOK_SECRET: str
+    AUTH_USER: type[models.User] = models.User
+    AUTH_VERIFICATION_STATE: type[models.VerificationState] = models.VerificationState
 
     BILLING_MODELS: BillingModels = BillingModels(
-        USER=User,
-        PRODUCT_PRICE=ProductPrice,
-        RESOURCE_ACCESS=ResourceAccess,
-        SUBSCRIPTION=Subscription,
-        METERED_USAGE=MeteredUsage,
-        PAYMENT=Payment,
-        CHECKOUT_SESSION=CheckoutSession,
-        STRIPE_EVENT=StripeEvent,
-        STRIPE_OBJECT=StripeObject,
-        PROJECTION_STATE=BillingProjectionState,
+        USER=models.User,
+        PRODUCT_PRICE=models.ProductPrice,
+        RESOURCE_ACCESS=models.ResourceAccess,
+        SUBSCRIPTION=models.Subscription,
+        METERED_USAGE=models.MeteredUsage,
+        USAGE_OPERATION=models.UsageOperation,
+        PAYMENT=models.Payment,
+        CHECKOUT_SESSION=models.CheckoutSession,
+        STRIPE_EVENT=models.StripeEvent,
+        STRIPE_OBJECT=models.StripeObject,
+        PROJECTION_STATE=models.BillingProjectionState,
     )
-
-    BILLING_PRODUCTS = BILLING_PRODUCTS
-    BILLING_METERED = BILLING_METERED
+    BILLING_PRODUCTS: Sequence[ProductBase] = enums.BILLING_PRODUCTS
+    BILLING_METERED: Mapping[MeteredIDBase, MeteredDefinition] = enums.BILLING_METERED
 ```
+
+`BillingConfig` reads `STRIPE_API_KEY` and `STRIPE_WEBHOOK_SECRET` from the
+environment. Initialize `AppConfig()` when your application starts.
 
 5. Mount the webhook router:
 
@@ -156,7 +177,8 @@ controller.app.include_router(billing_router)
 After that:
 
 - Include these tables in your normal Iceaxe `createdb` / migration flow.
-- Use the built-in `billing-sync` CLI.
+- [Run the billing workflows](docs/Prepaid.md#run-the-billing-workflows) so
+  paid sessions turn into local access rows.
 - In Stripe, configure a webhook for
   `/external/billing/webhooks/stripe` and set the resulting signing secret as
   `STRIPE_WEBHOOK_SECRET`.
@@ -165,23 +187,23 @@ After that:
 
 ```bash
 # Preview catalog changes without writing to Stripe
-billing-sync up --config your_app.config:AppConfig --dry-run
+billing-sync up --config myapp.config:AppConfig --dry-run
 
 # Push local BILLING_PRODUCTS into Stripe and upsert local price mappings
-billing-sync up --config your_app.config:AppConfig
+billing-sync up --config myapp.config:AppConfig
 
 # Mirror supported Stripe objects back into the local StripeObject table
-billing-sync down --config your_app.config:AppConfig
+billing-sync down --config myapp.config:AppConfig
 
 # Rebuild local billing projections for all users with a Stripe customer id
-stripe-sync materialize --config your_app.config:AppConfig
+stripe-sync materialize --config myapp.config:AppConfig
 ```
 
 If you prefer not to repeat the config path each time, set
 `MOUNTAINEER_BILLING_CONFIG`:
 
 ```bash
-export MOUNTAINEER_BILLING_CONFIG=your_app.config:AppConfig
+export MOUNTAINEER_BILLING_CONFIG=myapp.config:AppConfig
 
 billing-sync up --dry-run
 billing-sync up
@@ -254,7 +276,8 @@ The usual flow looks like this:
 4. Gate metered actions with `verify_capacity(...)`.
 5. Record successful usage with `record_metered_usage(...)`.
 
-Here are some examples of common validations you'll want to run after the user has started their subscription.
+For a complete [subscription example](docs/Subscriptions.md), follow a
+customer from Checkout through renewal and cancellation.
 
 ### Start the checkout flow
 
@@ -263,10 +286,10 @@ checkout session for one or more `(product_id, price_id)` pairs from your local
 catalog.
 
 ```python
-from collections.abc import Awaitable, Callable
+from uuid import UUID
 
 from fastapi import APIRouter, Depends
-from mountaineer_billing import BillingDependencies
+from mountaineer_billing import BillingDependencies, CheckoutBuilder
 from pydantic import BaseModel
 
 from myapp.enums import PriceID, ProductID
@@ -275,6 +298,7 @@ router = APIRouter()
 
 
 class StartCheckoutRequest(BaseModel):
+    purchase_id: UUID
     product_id: ProductID
     price_id: PriceID = PriceID.DEFAULT
 
@@ -282,11 +306,10 @@ class StartCheckoutRequest(BaseModel):
 @router.post("/billing/checkout")
 async def start_checkout(
     request: StartCheckoutRequest,
-    build_checkout: Callable[..., Awaitable[str]] = Depends(
-        BillingDependencies.checkout_builder
-    ),
+    build_checkout: CheckoutBuilder = Depends(BillingDependencies.checkout_builder),
 ) -> dict[str, str]:
     checkout_url = await build_checkout(
+        operation_id=request.purchase_id,
         products=[(request.product_id, request.price_id)],
         success_url="https://myapp.com/billing/success",
         cancel_url="https://myapp.com/billing",
@@ -294,6 +317,11 @@ async def start_checkout(
     )
     return {"checkout_url": checkout_url}
 ```
+
+Generate `purchase_id` once per purchase and reuse it with identical parameters
+on retries. The helper scopes the [Stripe idempotency key](https://docs.stripe.com/api/idempotent_requests)
+to the signed-in user. Stripe can prune keys after 24 hours. Check existing
+purchases before retrying an older checkout.
 
 If the current user does not yet have a `stripe_customer_id`,
 `checkout_builder` will create the Stripe customer before it creates the
@@ -325,19 +353,114 @@ async def billing_summary(
     }
 ```
 
+### Prepaid credits
+
+See the [step-by-step guide](docs/Prepaid.md) for authenticated routes,
+Stripe test mode and expected balances after each action.
+
+Use `Prepaid` for work whose final cost is measured after it runs. The
+balance starts at zero. A paid one-time Checkout purchase grants permanent
+units from the catalog. Subscription quota stays separate. Pick an integer
+unit and convert your costs into those units in the application.
+
+```python
+from mountaineer_billing import Prepaid, ResourceExhausted, UsageAlreadyRecorded
+
+credits = Prepaid(config, db_connection, user, MeteredID.ITEM_GENERATION)
+remaining = await credits.balance()
+
+try:
+    async with credits.usage(minimum=1, operation_id=job.id) as debit:
+        items = await generate_items()
+        charged = debit(len(items))
+except UsageAlreadyRecorded:
+    # Return the saved result for this job.
+    ...
+except ResourceExhausted:
+    # Ask the user to purchase a pack before starting more work.
+    ...
+```
+
+Use a dedicated connection outside any existing transaction. The context
+serializes spending for the same user and meter until the transaction exits.
+An exception rolls back the debit and any other writes on that connection.
+By default, an oversized debit raises `ResourceExhausted`. Set
+`cap_at_balance=True` to accept a partial final charge. Use the returned
+unit count to account for the difference.
+
+Use this API consistently for a prepaid meter. It counts only permanent
+grants, settled refills and usage with `is_perpetual=True`. Before moving an
+existing meter over, reconcile any historical one-time usage recorded as
+variable quota. Rebuilding a customer's Stripe projection preserves local
+grants that have neither a Stripe price ID nor a subscription ID.
+
+#### Optional card refills
+
+Refills are off by default. To support them, add two concrete tables,
+pass them to `BillingModels` as `AUTO_REFILL` and `REFILL_PAYMENT`, and apply
+your application's database migration.
+
+```python
+class AutoRefill(billing_models.AutoRefill[MeteredID], TableBase): ...
+class RefillPayment(billing_models.RefillPayment[MeteredID], TableBase): ...
+```
+
+From an authenticated action, offer the user a one-time licensed product
+with a single entitlement for this meter. Build the consent text on the
+server from the selected price, quantity and threshold. Redirect to the
+returned URL for card setup.
+
+```python
+url = await credits.setup_refill(
+    product_id=ProductID.CREDIT_PACK,
+    price_id=PriceID.DEFAULT,
+    threshold=10,
+    terms=(
+        "Save my card and charge $19.99 for 50 items whenever my balance "
+        "falls below 10 items, including now if already below 10. "
+        "I can turn this off in billing settings."
+    ),
+    success_url="https://example.com/billing?setup={CHECKOUT_SESSION_ID}",
+    cancel_url="https://example.com/billing",
+)
+```
+
+Send `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+`payment_intent.succeeded`, `payment_intent.payment_failed` and
+`payment_intent.canceled` to the existing signed webhook endpoint. Only the
+latest verified setup can enable charges. The threshold is an integer from
+one through the pack quantity. The agreed amount, currency and quantity
+stay fixed until the user disables refills and completes a new setup.
+
+The library checks the balance at activation and after a committed debit.
+A balance strictly below the threshold triggers one pack. A decline or
+required card authentication turns refills off. Use these methods on the
+same `Prepaid` instance in authenticated actions or background jobs.
+
+- `await credits.refill_status()` returns the authorization or `None`.
+  Send only the display fields your UI needs. Keep payment identifiers private.
+- `await credits.disable_refill()` stops future charges and invalidates setup
+  links. A payment already submitted can still settle.
+- `await credits.reconcile_refill()` recovers a pending payment by its saved
+  Stripe ID after an interruption. It can retry confirmation of the same
+  intent while enabled. Run it from a recovery job or an explicit user action.
+- `await credits.check_refill()` checks the current balance again, for example
+  after a temporary Stripe outage. It skips disabled and pending accounts.
+
 ### Gate and bill metered actions
 
-For authenticated actions that consume quota, the normal pattern is:
+This simple example counts every successful request. For work that can be
+redelivered, use the [keyed worker example](#retry-a-billing-action-safely)
+or the [subscription route](docs/Subscriptions.md#spend-one-generation).
 
 1. Reject the request if the user is already out of capacity.
 2. Record the usage as part of the same action.
 3. Let the dependency roll back the usage record if the action body fails. This will happen automatically if you use the record_metered_usage helper.
 
 ```python
-from mountaineer import Depends
+from fastapi import APIRouter, Depends
 from mountaineer_billing import BillingDependencies
 from pydantic import BaseModel
-from waymark import action
 
 from myapp.enums import MeteredID
 
@@ -346,7 +469,10 @@ class GenerateItemRequest(BaseModel):
     prompt: str
 
 
-@action
+router = APIRouter()
+
+
+@router.post("/generate")
 async def generate_item(
     request: GenerateItemRequest,
     _: bool = Depends(
@@ -365,69 +491,49 @@ async def generate_item(
     return await actually_generate_item(request.prompt)
 ```
 
-### Bill a specific user from a worker or daemon
+### Retry a billing action safely
 
-Sometimes the action that should consume quota runs outside the current request
-context. In that case, fetch the user yourself and evaluate the billing
-dependencies with `get_function_dependencies(...)`.
+Give each billable operation a UUID **before** enqueueing the job. Reuse
+that ID on every delivery. For a job with multiple billable steps, persist
+a separate ID for each step. Pass it to `Prepaid.usage` or build the
+`record_metered_usage` dependency at execution time as shown below.
+
+Include the `UsageOperation` table and `USAGE_OPERATION` setting from
+[Getting Started](#getting-started) and apply the migration before deploying
+keyed workers. The unique account, meter and operation ID are saved in the
+same transaction as the debit. A rollback allows a retry. A committed key
+raises `UsageAlreadyRecorded` before the work runs again, even on a later
+billing date. Keep the table with the usage ledger during restores.
+
+This example records one completed action against a subscription after the
+worker has loaded the user and verified capacity.
 
 ```python
+from contextlib import asynccontextmanager
 from uuid import UUID
 
-from iceaxe import DBConnection, select
-from iceaxe.mountaineer import DatabaseDependencies
-from mountaineer import CoreDependencies, Depends, dependency_override
-from mountaineer_auth import AuthDependencies
-from mountaineer_billing import BillingDependencies, UserBillingMixin
-from pydantic import BaseModel
-from waymark import action
-
-from myapp.config import AppConfig
+from mountaineer_billing import BillingDependencies, UsageAlreadyRecorded
 from myapp.enums import MeteredID
 
 
-class BillForMeteredTypeRequest(BaseModel):
-    user_id: UUID
-    metered_id: MeteredID
-    bill_amount: int = 1
-
-
-async def get_user_from_metered_request(
-    request: BillForMeteredTypeRequest,
-    db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
-    config: AppConfig = Depends(CoreDependencies.get_config_with_type(AppConfig)),
-) -> UserBillingMixin:
-    users = await db_connection.exec(
-        select(config.BILLING_MODELS.USER).where(
-            config.BILLING_MODELS.USER.id == request.user_id
-        )
+async def bill_completed_job(config, db, user, job_id: UUID):
+    resources = await BillingDependencies.get_user_resources(config, db, user)
+    allocation = BillingDependencies.get_user_allocation_metered(config, resources)
+    record = BillingDependencies.record_metered_usage(
+        MeteredID.ITEM_GENERATION, 1, operation_id=job_id
     )
-    user = users[0] if users else None
-    if not user:
-        raise ValueError(f"Could not find user {request.user_id}")
-    return user
-
-
-@action
-@dependency_override(
-    AuthDependencies.require_valid_user,
-    get_user_from_metered_request,
-)
-async def bill_for_metered_type(
-    request: BillForMeteredTypeRequest,
-    allocate_new_capacity: bool = Depends(
-        BillingDependencies.record_metered_usage(
-            request.metered_id,
-            request.bill_amount,
-        )
-    ),
-) -> bool:
-    return allocate_new_capacity
+    try:
+        async with asynccontextmanager(record)(
+            user=user, countdown_allocation=allocation, config=config, db_config=config
+        ):
+            pass
+    except UsageAlreadyRecorded:
+        return  # The previous attempt committed. Acknowledge this delivery.
 ```
 
-We recommend a dedicated action for this kind of billing side effect because it
-keeps retries explicit and separates "do the work" from "charge quota for the
-work".
+The library stores the debit marker. Your app owns any result it needs to
+return on a replay. Calls without an operation ID count separately. A Stripe
+payment ID protects a single payment and cannot identify a retried job.
 
 ### Use hosted pricing tables or buy buttons
 
@@ -480,7 +586,7 @@ stripe login
 stripe listen --forward-to localhost:5006/external/billing/webhooks/stripe
 ```
 
-Make sure the webhook signing secret it gives you is the same as the one speicified in your `.env` file.
+Make sure the webhook signing secret it gives you is the same as the one specified in your `.env` file.
 
 While you're in test mode (and pointed to your stripe `test` environment), you should use [fake card numbers](https://docs.stripe.com/testing):
 
@@ -500,7 +606,7 @@ Stripe often bumps the version of their API to include additional data or restru
 
 Use the standalone `uv` script in `scripts/` to clone Stripe's public OpenAPI repo history, deduplicate schema revisions by `info.version`, and generate versioned Pydantic packages under `mountaineer_billing/stripe/`. For now we limit ourselves to API definitions after 2023. Ones before had quite a bit of churn.
 
-See [docs/StripeTypes.md](docs/StripeTypes.md) for the rationale behind the generated typing layer, including why static type checking sees all Stripe versions while runtime validation stays lazy, and why we prune Stripe's full OpenAPI schema down to the object families we actually use.
+See [Stripe types](docs/Static-Analysis.md) for the rationale behind the generated typing layer, including why static type checking sees all Stripe versions while runtime validation stays lazy, and why we prune Stripe's full OpenAPI schema down to the object families we actually use.
 
 ```bash
 uv run scripts/generate_stripe_models.py

@@ -1,4 +1,6 @@
-from datetime import date, datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
+from uuid import uuid4
 
 import pytest
 from fastapi import Request
@@ -28,9 +30,9 @@ async def test_verify_capacity(
     db_connection: DBConnection,
     has_used: int,
     should_raise: bool,
-):
+) -> None:
     resource_access_grant = models.ResourceAccess(
-        started_datetime=datetime.now(timezone.utc),
+        started_datetime=datetime.now(UTC),
         is_perpetual=True,
         stripe_price_id=None,
         stripe_product_id=None,
@@ -40,17 +42,16 @@ async def test_verify_capacity(
     )
     await db_connection.insert([resource_access_grant])
 
-    def echo_db_connection():
-        return db_connection
+    overrides: dict[Callable[..., object], Callable[..., object]] = {
+        DatabaseDependencies.get_db_connection: lambda: db_connection,
+        AuthDependencies.require_valid_user: lambda: user,
+    }
 
     verify_fn = BillingDependencies.verify_capacity(models.MeteredID.ITEM_GENERATION)
     async with get_function_dependencies(
         callable=verify_fn,
         request=mock_request,
-        dependency_overrides={
-            DatabaseDependencies.get_db_connection: echo_db_connection,
-            AuthDependencies.require_valid_user: lambda: user,
-        },
+        dependency_overrides=overrides,
     ) as values:
         assert verify_fn(**values)
 
@@ -58,7 +59,7 @@ async def test_verify_capacity(
     metered_usage = models.MeteredUsage(
         metered_id=models.MeteredID.ITEM_GENERATION,
         metered_usage=has_used,
-        metered_date=date.today(),
+        metered_date=datetime.now(UTC).date(),
         user_id=user.id,
     )
     await db_connection.insert([metered_usage])
@@ -66,13 +67,29 @@ async def test_verify_capacity(
     async with get_function_dependencies(
         callable=verify_fn,
         request=mock_request,
-        dependency_overrides={
-            DatabaseDependencies.get_db_connection: echo_db_connection,
-            AuthDependencies.require_valid_user: lambda: user,
-        },
+        dependency_overrides=overrides,
     ) as values:
         if should_raise:
             with pytest.raises(ResourceExhausted):
                 verify_fn(**values)
         else:
             verify_fn(**values)
+
+
+@pytest.mark.parametrize("fractions, expected", [([0.58], 29), ([0.25, 0.25], 25)])
+def test_prorated_grants_sum_before_truncation(
+    config: models.AppConfig, fractions: list[float], expected: int
+) -> None:
+    user_id = uuid4()
+    grants = [
+        models.ResourceAccess(
+            started_datetime=None,
+            user_id=user_id,
+            product_id=models.ProductID.ONEOFF_50_ITEMS,
+            prorated_usage=fraction,
+            is_perpetual=True,
+        )
+        for fraction in fractions
+    ]
+    allocation = BillingDependencies.get_user_allocation_metered(config, grants)
+    assert allocation[models.MeteredID.ITEM_GENERATION].perpetual == expected

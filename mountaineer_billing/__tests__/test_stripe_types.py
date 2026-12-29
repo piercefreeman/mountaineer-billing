@@ -62,6 +62,7 @@ def test_checkout_session_round_trip_is_fast() -> None:
         payload,
         api_version=api_version,
     )
+    assert model is not None
     serialized = model.model_dump(mode="json")
     cold_elapsed = perf_counter() - cold_started
 
@@ -76,6 +77,7 @@ def test_checkout_session_round_trip_is_fast() -> None:
         )
         deserialize_timings.append(perf_counter() - deserialize_started)
 
+        assert model is not None
         serialize_started = perf_counter()
         serialized = model.model_dump(mode="json")
         serialize_timings.append(perf_counter() - serialize_started)
@@ -102,7 +104,16 @@ def test_checkout_session_round_trip_is_fast() -> None:
 
 @pytest.mark.parametrize("api_version", ["2025-03-31.basil", "2026-03-25.dahlia"])
 @pytest.mark.parametrize("account_type", ["account", "self", "stripe"])
-def test_checkout_merchant_of_record_round_trip(api_version, account_type):
+def test_checkout_merchant_of_record_round_trip(
+    api_version: str, account_type: str
+) -> None:
+    from mountaineer_billing.stripe.v2025_03_31_basil.models.checkout import (
+        Session as BasilSession,
+    )
+    from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import (
+        Session as DahliaSession,
+    )
+
     _, payload = _load_checkout_session_payload()
     payload[VERSION_DISCRIMINATOR_FIELD] = api_version
     payload["automatic_tax"] = {
@@ -117,9 +128,14 @@ def test_checkout_merchant_of_record_round_trip(api_version, account_type):
     model = StripeCheckoutSessionAdapter.validate_python(
         payload, api_version=api_version
     )
+    assert model is not None
     serialized = model.model_dump(mode="json")
     restored = StripeCheckoutSessionAdapter.validate_python(serialized)
+    assert isinstance(restored, (BasilSession, DahliaSession))
+    assert restored.automatic_tax.liability is not None
     assert restored.automatic_tax.liability.type == account_type
+    assert restored.invoice_creation is not None
+    assert restored.invoice_creation.invoice_data.issuer is not None
     assert restored.invoice_creation.invoice_data.issuer.type == account_type
     payload["automatic_tax"]["liability"]["type"] = "unknown"
     with pytest.raises(ValidationError):

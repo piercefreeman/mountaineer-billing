@@ -1,6 +1,5 @@
 from collections.abc import Mapping
 from decimal import Decimal
-from typing import Any, cast
 
 import stripe
 from fastapi import APIRouter, Depends, Request
@@ -19,25 +18,13 @@ from mountaineer_billing.daemons.reload_stripe_object import (
     to_datetime,
 )
 from mountaineer_billing.logging import LOGGER
+from mountaineer_billing.prepaid import handle_refill_event
 
 router = APIRouter(prefix="/external/billing")
 
 
-def _json_safe_webhook_value(value: Any) -> Any:
-    """Convert Stripe webhook payload values into plain JSON-safe primitives.
-
-    Stripe's Python SDK can surface ``Decimal`` instances inside nested event
-    payloads such as invoice line pricing data. Pydantic would serialize those
-    values correctly in ``mode="json"``, but this webhook path does not persist
-    a Pydantic model. We first convert the Stripe event into a plain nested
-    Python ``dict`` via ``stripe_object_to_dict(...)`` and then store that raw
-    payload in ``StripeEvent.payload`` as JSON. Without this normalization,
-    those ``Decimal`` values are rejected by the normal JSON encoder as not
-    serializable.
-
-    We stringify decimals instead of coercing to float so we preserve the exact
-    value that Stripe sent.
-    """
+def _json_safe_webhook_value(value: object) -> object:
+    """Preserve the precise text of Stripe decimals when saving nested JSON."""
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, Mapping):
@@ -45,9 +32,7 @@ def _json_safe_webhook_value(value: Any) -> Any:
             str(key): _json_safe_webhook_value(nested_value)
             for key, nested_value in value.items()
         }
-    if isinstance(value, list):
-        return [_json_safe_webhook_value(item) for item in value]
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [_json_safe_webhook_value(item) for item in value]
     return value
 
@@ -59,9 +44,9 @@ async def stripe_webhook(
         CoreDependencies.get_config_with_type(BillingConfig)
     ),
     db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
-):
+) -> dict[str, str | bool]:
     payload = await request.body()
-    signature_header = request.headers["stripe-signature"]
+    signature_header = request.headers.get("stripe-signature", "")
 
     try:
         event = stripe.Webhook.construct_event(
@@ -70,49 +55,32 @@ async def stripe_webhook(
             config.STRIPE_WEBHOOK_SECRET,
             api_key=config.STRIPE_API_KEY,
         )
-    except ValueError as e:
-        # Invalid payload
-        raise e
-    except SignatureVerificationError as e:
-        # Invalid signature
-        LOGGER.error(f"Invalid stripe webhook signature: {e}: {signature_header}")
-        raise e
+    except SignatureVerificationError:
+        LOGGER.error("Invalid Stripe webhook signature")
+        raise
 
-    event_payload = cast(
-        dict[str, Any],
-        _json_safe_webhook_value(stripe_object_to_dict(event)),
-    )
+    event_payload = stripe_object_to_dict(event)
     stripe_event_id = event_payload.get("id")
     stripe_event_type = event_payload.get("type")
     if not isinstance(stripe_event_id, str) or not isinstance(stripe_event_type, str):
         raise ValueError("Stripe event payload is missing required id or type fields")
 
-    raw_object_payload: dict[str, Any] | None = None
     data = event_payload.get("data")
-    if isinstance(data, dict):
-        data_object = data.get("object")
-        if isinstance(data_object, dict):
-            raw_object_payload = data_object
-
-    stripe_object_id = nested_id(raw_object_payload)
-    stripe_object_type = (
-        raw_object_payload.get("object")
-        if raw_object_payload and isinstance(raw_object_payload.get("object"), str)
-        else None
-    )
-    stripe_customer_id = (
-        extract_customer_id(raw_object_payload) if raw_object_payload else None
-    )
+    data_object = data.get("object") if isinstance(data, dict) else None
+    raw_object = data_object if isinstance(data_object, dict) else {}
+    object_type = raw_object.get("object")
 
     stripe_event = config.BILLING_MODELS.STRIPE_EVENT(
         stripe_event_id=stripe_event_id,
         stripe_event_type=stripe_event_type,
-        stripe_object_id=stripe_object_id,
-        stripe_object_type=stripe_object_type,
-        stripe_customer_id=stripe_customer_id,
+        stripe_object_id=nested_id(raw_object),
+        stripe_object_type=object_type if isinstance(object_type, str) else None,
+        stripe_customer_id=extract_customer_id(raw_object),
         livemode=bool(event_payload.get("livemode", False)),
         stripe_created_at=to_datetime(event_payload.get("created")),
-        payload=event_payload,
+        payload={
+            key: _json_safe_webhook_value(value) for key, value in event_payload.items()
+        },
     )
     upsert_results = await db_connection.upsert(
         [stripe_event],
@@ -132,6 +100,7 @@ async def stripe_webhook(
         raise ValueError("Failed to persist validated Stripe event")
 
     saved_event_id = upsert_results[0][0]
+    await handle_refill_event(event, config, db_connection)
     await ReloadStripeObject().run(event_id=saved_event_id)
 
     return dict(success=True, event_id=stripe_event_id)

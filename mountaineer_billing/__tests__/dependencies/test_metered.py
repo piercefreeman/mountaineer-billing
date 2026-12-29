@@ -1,4 +1,9 @@
+import asyncio
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import patch
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
@@ -10,6 +15,12 @@ from mountaineer import Depends
 from mountaineer.dependencies import get_function_dependencies
 from mountaineer_auth import AuthDependencies
 
+from mountaineer_billing import (
+    MeteredDefinition,
+    Prepaid,
+    RollupType,
+    UsageAlreadyRecorded,
+)
 from mountaineer_billing.__tests__ import conf_models as models
 from mountaineer_billing.dependencies.metered import (
     CapacityAllocation,
@@ -78,9 +89,7 @@ async def test_record_metered_usage(
     expected_variable_usage: int,
     user: models.User,
     db_connection: DBConnection,
-):
-    # The function call creates an inner dependency that
-    # has to be evaluated
+) -> None:
     dependency = record_metered_usage(
         metered_id=models.MeteredID.ITEM_GENERATION,
         add_value=value,
@@ -119,6 +128,101 @@ async def test_record_metered_usage(
         assert len(variable_allocation) == 0
 
 
+@pytest.mark.asyncio
+async def test_metered_retry_claims_the_whole_debit_once(
+    config: models.AppConfig, user: models.User, db_connection: DBConnection
+) -> None:
+    meter = models.MeteredID.ITEM_GENERATION
+    operation_id = uuid4()
+
+    def spend(key: UUID) -> AbstractAsyncContextManager[bool]:
+        dependency = record_metered_usage(meter, 8, operation_id=key)
+        return asynccontextmanager(dependency)(
+            user=user,
+            countdown_allocation={meter: CapacityAllocation(variable=5, perpetual=5)},
+            config=config,
+            db_config=config,
+        )
+
+    with pytest.raises(RuntimeError, match="abort"):
+        async with spend(operation_id):
+            raise RuntimeError("abort")
+
+    async def attempt() -> bool:
+        try:
+            async with spend(operation_id):
+                return True
+        except UsageAlreadyRecorded:
+            return False
+
+    assert sorted(await asyncio.gather(attempt(), attempt())) == [False, True]
+    async with spend(uuid4()):
+        pass
+    rows = await db_connection.exec(select(models.MeteredUsage))
+    assert len(rows) == 2
+    # The two committed actions use 5 renewable and 5 permanent units.
+    # The remaining 6 are overage, which the recorder tracks as variable.
+    assert {row.is_perpetual: row.metered_usage for row in rows} == {False: 11, True: 5}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_debits_share_the_remaining_monthly_quota(
+    config: models.AppConfig, user: models.User, db_connection: DBConnection
+) -> None:
+    meter = models.MeteredID.ITEM_GENERATION
+    config = config.model_copy(
+        update={
+            "BILLING_METERED": {
+                meter: MeteredDefinition(usage_rollup=RollupType.CURRENT_CYCLE)
+            }
+        }
+    )
+    now = datetime.now(UTC)
+    previous = now - timedelta(days=40)
+    grants = [
+        models.ResourceAccess(
+            user_id=user.id,
+            started_datetime=previous,
+            product_id=product,
+            is_perpetual=perpetual,
+        )
+        for product, perpetual in (
+            (models.ProductID.SUBSCRIPTION_GOLD, False),
+            (models.ProductID.ONEOFF_50_ITEMS, True),
+        )
+    ]
+    await db_connection.insert(grants)
+    await db_connection.insert(
+        [
+            models.MeteredUsage(
+                user_id=user.id,
+                metered_date=previous.date(),
+                metered_id=meter,
+                metered_usage=units,
+                is_perpetual=perpetual,
+            )
+            for units, perpetual in ((20, False), (49, True))
+        ]
+    )
+    allocation = get_user_allocation_metered(config, grants)
+
+    async def spend() -> None:
+        record = record_metered_usage(meter, 7, operation_id=uuid4())
+        async with asynccontextmanager(record)(
+            user=user, countdown_allocation=allocation, config=config, db_config=config
+        ):
+            pass
+
+    await asyncio.gather(spend(), spend(), spend())
+    rows = await db_connection.exec(
+        select(models.MeteredUsage).where(
+            models.MeteredUsage.metered_date > previous.date()
+        )
+    )
+    assert {row.is_perpetual: row.metered_usage for row in rows} == {False: 20, True: 1}
+    assert await Prepaid(config, db_connection, user, meter).balance() == 0
+
+
 class ConstraintUser(TableBase):
     """
     Create a database mock with a constraint that we can use to trigger
@@ -134,96 +238,57 @@ class ConstraintUser(TableBase):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "capacity_allocation, value, expected_variable_usage, expected_perpetual_usage, failure_type",
-    [
-        # User failure during yield
-        (CapacityAllocation(perpetual=5, variable=5), 8, 0, 0, "user"),
-        # Server failure on first debit (variable allocation)
-        (CapacityAllocation(perpetual=5, variable=5), 8, 0, 0, "server_variable"),
-        # Server failure on second debit (perpetual allocation)
-        # Should rollback the successfully completed variable debit
-        (CapacityAllocation(perpetual=5, variable=5), 8, 0, 0, "server_perpetual"),
-        # User database failure invalidates the transaction
-        (CapacityAllocation(perpetual=5, variable=5), 8, 0, 0, "user_db"),
-    ],
+    "failure_type",
+    ["user", "server_variable", "server_perpetual", "user_db"],
 )
 async def test_record_metered_usage_failures(
     mock_request: Request,
-    capacity_allocation: CapacityAllocation,
-    value: int,
-    expected_variable_usage: int,
-    expected_perpetual_usage: int,
     failure_type: str,
     user: models.User,
     db_connection: DBConnection,
-):
-    """
-    Test that we only roll-back the values that have been successfully
-    debited in the case of a failure.
+) -> None:
+    """A failed split debit must leave neither usage nor a committed retry key."""
+    meter = models.MeteredID.ITEM_GENERATION
+    allocation = CapacityAllocation(perpetual=5, variable=5)
 
-    """
+    async def mock_metered_atomic_increase(*, is_perpetual: bool, **kwargs: Any) -> int:
+        if failure_type == ("server_perpetual" if is_perpetual else "server_variable"):
+            raise ValueError(failure_type)
+        return await metered_atomic_increase(is_perpetual=is_perpetual, **kwargs)
 
-    async def mock_metered_atomic_increase(*args, **kwargs):
-        is_perpetual = kwargs.get("is_perpetual", False)
-        if failure_type == "server_perpetual" and is_perpetual:
-            raise ValueError("Server error on perpetual")
-        elif failure_type == "server_variable" and not is_perpetual:
-            raise ValueError("Server error on variable")
-        # Run a real successful debit
-        return await metered_atomic_increase(*args, **kwargs)
+    async def mock_user_function(
+        metered_usage: bool = Depends(
+            record_metered_usage(meter, 8, operation_id=uuid4())
+        ),
+        db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
+    ) -> None:
+        if failure_type == "user":
+            raise ValueError(failure_type)
+        if failure_type == "user_db":
+            await db_connection.insert([ConstraintUser(name="Alice")])
+            await db_connection.insert([ConstraintUser(name="Alice")])
 
-    with patch(
-        "mountaineer_billing.dependencies.metered.metered_atomic_increase"
-    ) as metered_atomic_increase_mock:
-        metered_atomic_increase_mock.side_effect = mock_metered_atomic_increase
+    expected_error = (
+        pytest.raises(asyncpg.exceptions.UniqueViolationError)
+        if failure_type == "user_db"
+        else pytest.raises(ValueError, match=f"^{failure_type}$")
+    )
+    with (
+        patch(
+            "mountaineer_billing.dependencies.metered.metered_atomic_increase",
+            side_effect=mock_metered_atomic_increase,
+        ),
+        expected_error,
+    ):
+        async with get_function_dependencies(
+            callable=mock_user_function,
+            request=mock_request,
+            dependency_overrides={
+                AuthDependencies.require_valid_user: lambda: user,
+                get_user_allocation_metered: lambda: {meter: allocation},
+            },
+        ) as values:
+            await mock_user_function(**values)
 
-        async def mock_user_function(
-            metered_usage: bool = Depends(
-                record_metered_usage(
-                    metered_id=models.MeteredID.ITEM_GENERATION,
-                    add_value=value,
-                )
-            ),
-            db_connection: DBConnection = Depends(
-                DatabaseDependencies.get_db_connection
-            ),
-        ):
-            if failure_type == "user":
-                raise ValueError("User-induced failure, should cause rollback of debit")
-            elif failure_type == "user_db":
-                # Simulate a user database failure
-                user1 = ConstraintUser(name="Alice")
-                await db_connection.insert([user1])
-
-                user2 = ConstraintUser(name="Alice")
-                await db_connection.insert([user2])
-
-        try:
-            async with get_function_dependencies(
-                callable=mock_user_function,
-                request=mock_request,
-                dependency_overrides={
-                    AuthDependencies.require_valid_user: lambda: user,
-                    get_user_allocation_metered: lambda: {
-                        models.MeteredID.ITEM_GENERATION: capacity_allocation
-                    },
-                },
-            ) as values:
-                await mock_user_function(**values)
-
-        except (ValueError, asyncpg.exceptions.UniqueViolationError):
-            # Expected exceptions for failure scenarios
-            pass
-
-    # Retrieve the latest billed usage
-    metered_usage_query = select(models.MeteredUsage)
-    metered_usage = await db_connection.exec(metered_usage_query)
-    perpetual_allocation = [
-        usage.metered_usage for usage in metered_usage if usage.is_perpetual
-    ]
-    variable_allocation = [
-        usage.metered_usage for usage in metered_usage if not usage.is_perpetual
-    ]
-
-    assert sum(perpetual_allocation or [0]) == expected_perpetual_usage
-    assert sum(variable_allocation or [0]) == expected_variable_usage
+    assert await db_connection.exec(select(models.MeteredUsage)) == []
+    assert await db_connection.exec(select(models.UsageOperation)) == []

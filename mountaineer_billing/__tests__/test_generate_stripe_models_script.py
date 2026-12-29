@@ -2,8 +2,10 @@ import importlib.util
 import json
 import subprocess
 import sys
+from contextlib import nullcontext
 from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from pydantic import BaseModel
@@ -13,11 +15,11 @@ SCRIPT_PATH = (
 )
 
 
-def _load_script_module():
+def _load_script_module() -> ModuleType:
     spec = importlib.util.spec_from_file_location("generate_stripe_models", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    assert spec.loader is not None
     spec.loader.exec_module(module)
     return module
 
@@ -36,7 +38,7 @@ def _run(command: list[str], cwd: Path) -> str:
     return result.stdout.strip()
 
 
-def _write_json(path: Path, payload: dict):
+def _write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
@@ -208,7 +210,7 @@ def _fake_codegen_script(script_path: Path) -> None:
     script_path.chmod(0o755)
 
 
-def test_package_name_for_version():
+def test_package_name_for_version() -> None:
     assert stripe_codegen.package_name_for_version("2026-02-25.clover") == (
         "v2026_02_25_clover"
     )
@@ -217,14 +219,14 @@ def test_package_name_for_version():
     ) == ("v2026_03_04_preview_embedded_connect_beta_v2")
 
 
-def test_build_parser_accepts_no_fetch_alias():
+def test_build_parser_accepts_no_fetch_alias() -> None:
     parser = stripe_codegen.build_parser()
     args = parser.parse_args(["--no-fetch"])
 
     assert args.skip_fetch is True
 
 
-def test_collect_schema_revisions_prefers_latest_schema(tmp_path: Path):
+def test_collect_schema_revisions_prefers_latest_schema(tmp_path: Path) -> None:
     repo_dir = tmp_path / "stripe-openapi"
     repo_dir.mkdir()
     _init_repo(repo_dir)
@@ -274,7 +276,7 @@ def test_collect_schema_revisions_prefers_latest_schema(tmp_path: Path):
     assert revisions[1].schema_path == "latest/openapi.spec3.json"
 
 
-def test_generate_stripe_package_writes_versioned_modules(tmp_path: Path):
+def test_generate_stripe_package_writes_versioned_modules(tmp_path: Path) -> None:
     repo_dir = tmp_path / "stripe-openapi"
     repo_dir.mkdir()
     _init_repo(repo_dir)
@@ -388,7 +390,7 @@ def test_generate_stripe_package_writes_versioned_modules(tmp_path: Path):
     )
 
 
-def test_generate_stripe_package_prunes_unreachable_components(tmp_path: Path):
+def test_generate_stripe_package_prunes_unreachable_components(tmp_path: Path) -> None:
     repo_dir = tmp_path / "stripe-openapi"
     repo_dir.mkdir()
     _init_repo(repo_dir)
@@ -469,8 +471,8 @@ def test_generate_stripe_package_prunes_unreachable_components(tmp_path: Path):
 
 
 def test_generate_stripe_package_uses_local_cpu_count_for_pool(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo_dir = tmp_path / "stripe-openapi"
     repo_dir.mkdir()
     _init_repo(repo_dir)
@@ -494,25 +496,14 @@ def test_generate_stripe_package_uses_local_cpu_count_for_pool(
     pool_processes: list[int] = []
 
     class FakePool:
-        def __init__(self, *, processes: int):
-            pool_processes.append(processes)
+        imap_unordered = staticmethod(map)
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def imap_unordered(self, func, iterable):
-            for item in iterable:
-                yield func(item)
+    def fake_pool_factory(*, processes: int) -> nullcontext[FakePool]:
+        pool_processes.append(processes)
+        return nullcontext(FakePool())
 
     monkeypatch.setattr(stripe_codegen, "_local_cpu_count", lambda: 7)
-    monkeypatch.setattr(
-        stripe_codegen,
-        "_pool_factory",
-        lambda *, processes: FakePool(processes=processes),
-    )
+    monkeypatch.setattr(stripe_codegen, "_pool_factory", fake_pool_factory)
 
     revisions = stripe_codegen.generate_stripe_package(
         repo_dir=repo_dir,
@@ -528,7 +519,9 @@ def test_generate_stripe_package_uses_local_cpu_count_for_pool(
     assert pool_processes == [7]
 
 
-def test_generated_types_module_resolves_version_specific_models(tmp_path: Path):
+def test_generated_types_module_resolves_version_specific_models(
+    tmp_path: Path,
+) -> None:
     repo_dir = tmp_path / "stripe-openapi"
     repo_dir.mkdir()
     _init_repo(repo_dir)
@@ -648,7 +641,7 @@ def test_generated_types_module_resolves_version_specific_models(tmp_path: Path)
 @pytest.mark.parametrize(
     "version", ["2025-02-24.acacia", "2025-03-31.basil", "2026-03-25.dahlia"]
 )
-def test_codegen_preserves_managed_payments_account_type(version):
+def test_codegen_preserves_managed_payments_account_type(version: str) -> None:
     schema = _make_schema(
         version=version,
         title="Managed Payments",

@@ -1,0 +1,404 @@
+"""Prepaid usage and opt-in off-session refills for one account and meter."""
+
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import UUID
+
+import stripe
+from iceaxe import DBConnection, func, select
+
+from mountaineer_auth import UserAuthMixin
+
+from mountaineer_billing import models
+from mountaineer_billing.config import BillingConfig
+from mountaineer_billing.dependencies.allocation import (
+    get_user_allocation_metered,
+    get_user_resources,
+)
+from mountaineer_billing.dependencies.stripe import stripe_customer_id_for_user
+from mountaineer_billing.enums import PriceBillingInterval
+from mountaineer_billing.exceptions import ResourceExhausted
+from mountaineer_billing.logging import LOGGER
+from mountaineer_billing.metered import claim_usage, lock_meter, metered_atomic_increase
+from mountaineer_billing.products import (
+    LicensedProduct,
+    MeteredIDBase,
+    PriceIDBase,
+    ProductIDBase,
+)
+
+
+@dataclass(frozen=True)
+class Prepaid:
+    """An account's permanent units. Use a dedicated connection for usage()."""
+
+    config: BillingConfig
+    db: DBConnection
+    user: models.UserBillingMixin
+    metered_id: MeteredIDBase
+
+    async def balance(self) -> int:
+        resources = await get_user_resources(self.config, self.db, self.user)
+        allocated = get_user_allocation_metered(self.config, resources)
+        units = allocated[self.metered_id].perpetual
+        receipts = self.config.BILLING_MODELS.REFILL_PAYMENT
+        if receipts is not None:
+            [paid] = await self.db.exec(
+                select(func.sum(receipts.units)).where(
+                    receipts.user_id == self.user.id,
+                    receipts.metered_id == self.metered_id,
+                )
+            )
+            units += int(paid or 0)
+        usage = self.config.BILLING_MODELS.METERED_USAGE
+        [used] = await self.db.exec(
+            select(func.sum(usage.metered_usage)).where(
+                usage.user_id == self.user.id,
+                usage.metered_id == self.metered_id,
+                usage.is_perpetual == True,  # noqa: E712
+            )
+        )
+        return max(0, units - int(used or 0))
+
+    @asynccontextmanager
+    async def usage(
+        self,
+        *,
+        minimum: int = 1,
+        cap_at_balance: bool = False,
+        operation_id: UUID | None = None,
+    ) -> AsyncIterator[Callable[[int], int]]:
+        """Check funds before work and debit actual usage on success.
+
+        Reusing a committed operation_id raises UsageAlreadyRecorded before
+        entering the block. Unkeyed calls each count as separate work.
+        """
+        if type(minimum) is not int or minimum <= 0:
+            raise ValueError("minimum must be a positive integer")
+        async with self.db.transaction():
+            await lock_meter(self.db, self.user, self.metered_id)
+            if operation_id is not None:
+                await claim_usage(
+                    self.config, self.db, self.user, self.metered_id, operation_id
+                )
+            available = await self.balance()
+            if available < minimum:
+                raise ResourceExhausted(f"Insufficient {self.metered_id} credits")
+            remaining = available
+
+            def debit(units: int) -> int:
+                nonlocal remaining
+                if type(units) is not int or units < 0:
+                    raise ValueError("units must be a nonnegative integer")
+                if units > remaining and not cap_at_balance:
+                    raise ResourceExhausted(f"Insufficient {self.metered_id} credits")
+                charged = min(units, remaining)
+                remaining -= charged
+                return charged
+
+            yield debit
+            if remaining == available:
+                return
+            await metered_atomic_increase(
+                user=self.user,
+                metered_id=self.metered_id,
+                metered_date=datetime.now(UTC).date(),
+                value=available - remaining,
+                is_perpetual=True,
+                db_connection=self.db,
+                config=self.config,
+            )
+
+        # Only a committed debit may trigger a payment. A payment outage cannot
+        # undo work the caller has already paid for.
+        if self.config.BILLING_MODELS.AUTO_REFILL is not None:
+            try:
+                await self.check_refill()
+            except Exception:
+                LOGGER.exception("Could not complete prepaid refill")
+
+    async def refill_status(self, *, lock: bool = False) -> models.AutoRefill | None:
+        """Read the authorization server-side. Do not expose Stripe IDs to clients."""
+        table = self.config.BILLING_MODELS.AUTO_REFILL
+        if table is None:
+            return None
+        query = select(table).where(
+            table.user_id == self.user.id, table.metered_id == self.metered_id
+        )
+        rows = await self.db.exec(query.for_update() if lock else query)
+        return rows[0] if rows else None
+
+    async def setup_refill(
+        self,
+        *,
+        product_id: ProductIDBase,
+        price_id: PriceIDBase,
+        threshold: int,
+        terms: str,
+        success_url: str,
+        cancel_url: str,
+    ) -> str:
+        """Return a hosted card setup URL. Only the latest completed setup can opt in."""
+        table = self.config.BILLING_MODELS.AUTO_REFILL
+        if (
+            table is None
+            or not self.config.STRIPE_API_KEY
+            or not self.config.STRIPE_WEBHOOK_SECRET
+        ):
+            raise ValueError("Auto-refill is not configured")
+        if not terms.strip() or not isinstance(self.user, UserAuthMixin):
+            raise ValueError(
+                "Card setup requires an authenticated user and consent terms"
+            )
+        product = next(
+            (p for p in self.config.BILLING_PRODUCTS if p.id == product_id), None
+        )
+        if not isinstance(product, LicensedProduct) or len(product.entitlements) != 1:
+            raise ValueError("Choose a single-meter credit pack")
+        allocation = product.entitlements[0]
+        price = next((p for p in product.prices if p.id == price_id), None)
+        if (
+            allocation.asset != self.metered_id
+            or not price
+            or price.frequency != PriceBillingInterval.ONETIME
+            or price.cost <= 0
+        ):
+            raise ValueError("Invalid one-time price for this meter")
+        if type(threshold) is not int or not 0 < threshold <= allocation.quantity:
+            raise ValueError("Threshold must be between one and the pack quantity")
+
+        customer = await stripe_customer_id_for_user(self.user, self.config, self.db)
+        async with self.db.transaction():
+            # Serialize setup even before the first authorization exists.
+            users = self.config.BILLING_MODELS.USER
+            await self.db.exec(
+                select(users).where(users.id == self.user.id).for_update()
+            )
+            current = await self.refill_status(lock=True)
+            if current and (current.enabled or current.pending_intent_id):
+                raise ValueError("Auto-refill already active or processing")
+            session = await stripe.checkout.Session.create_async(
+                mode="setup",
+                customer=customer,
+                client_reference_id=str(self.user.id),
+                payment_method_types=["card"],
+                custom_text={"submit": {"message": terms}},
+                metadata={
+                    "meter": str(self.metered_id),
+                    "threshold": str(threshold),
+                    "amount": str(price.cost),
+                    "currency": price.currency,
+                    "units": str(allocation.quantity),
+                },
+                success_url=success_url,
+                cancel_url=cancel_url,
+                api_key=self.config.STRIPE_API_KEY,
+            )
+            if not session.url:
+                raise ValueError("Missing Stripe setup URL")
+            if current:
+                await self.db.delete([current])
+            await self.db.insert(
+                [
+                    table(
+                        user_id=self.user.id,
+                        metered_id=self.metered_id,
+                        product_id=product.id,
+                        price_id=price.id,
+                        amount=price.cost,
+                        currency=price.currency.lower(),
+                        units=allocation.quantity,
+                        threshold=threshold,
+                        setup_session_id=session.id,
+                    )
+                ]
+            )
+        return session.url
+
+    async def disable_refill(self) -> None:
+        """Invalidate outstanding setup links. Already submitted payments may settle."""
+        async with self.db.transaction():
+            refill = await self.refill_status(lock=True)
+            if refill:
+                refill.payment_method_id = None
+                refill.setup_session_id = None
+                refill.failed = False
+                await self.db.update([refill])
+
+    async def check_refill(self) -> None:
+        """Start at most one new payment below the threshold."""
+        async with self.db.transaction():
+            refill = await self.refill_status(lock=True)
+            if not refill or not refill.enabled or refill.pending_intent_id:
+                return
+            if await self.balance() >= refill.threshold:
+                return
+            if (
+                not self.user.stripe_customer_id
+                or not self.config.STRIPE_API_KEY
+                or not self.config.STRIPE_WEBHOOK_SECRET
+            ):
+                raise ValueError("Missing Stripe customer or configuration")
+            # Creation does not charge the card. Commit the payment ID first so
+            # a worker crash or a lost confirmation can be reconciled safely.
+            intent = await stripe.PaymentIntent.create_async(
+                customer=self.user.stripe_customer_id,
+                payment_method=refill.payment_method_id,
+                payment_method_types=["card"],
+                amount=refill.amount,
+                currency=refill.currency,
+                api_key=self.config.STRIPE_API_KEY,
+            )
+            refill.pending_intent_id = intent.id
+            await self.db.update([refill])
+        await self._confirm(intent)
+
+    def _validate_intent(
+        self, refill: models.AutoRefill, intent: stripe.PaymentIntent
+    ) -> None:
+        if (
+            not self.user.stripe_customer_id
+            or intent.customer != self.user.stripe_customer_id
+            or intent.amount != refill.amount
+            or intent.currency != refill.currency
+        ):
+            raise ValueError("Refill payment mismatch")
+
+    async def _confirm(self, intent: stripe.PaymentIntent) -> None:
+        # The user can disable refills while Stripe creates or retrieves the intent.
+        refill = await self.refill_status()
+        if not refill or refill.pending_intent_id != intent.id:
+            return
+        self._validate_intent(refill, intent)
+        if not refill.enabled:
+            canceled = await stripe.PaymentIntent.cancel_async(
+                intent.id, api_key=self.config.STRIPE_API_KEY
+            )
+            await self._settle(canceled)
+            return
+        try:
+            result = await stripe.PaymentIntent.confirm_async(
+                intent.id,
+                api_key=self.config.STRIPE_API_KEY,
+                off_session=True,
+                error_on_requires_action=True,
+                idempotency_key=f"refill-{intent.id}",
+            )
+        except stripe.StripeError:
+            # Never infer whether money moved from a transport exception.
+            result = await stripe.PaymentIntent.retrieve_async(
+                intent.id, api_key=self.config.STRIPE_API_KEY
+            )
+        await self._settle(result)
+
+    async def reconcile_refill(self) -> None:
+        """Recover a pending payment without creating another PaymentIntent."""
+        refill = await self.refill_status()
+        if not refill or not refill.pending_intent_id:
+            return
+        intent = await stripe.PaymentIntent.retrieve_async(
+            refill.pending_intent_id, api_key=self.config.STRIPE_API_KEY
+        )
+        if intent.status == "requires_confirmation":
+            await self._confirm(intent)
+        else:
+            await self._settle(intent)
+
+    async def _settle(self, intent: stripe.PaymentIntent) -> None:
+        async with self.db.transaction():
+            refill = await self.refill_status(lock=True)
+            if not refill or refill.pending_intent_id != intent.id:
+                return
+            self._validate_intent(refill, intent)
+            if intent.status == "succeeded":
+                if intent.amount_received != refill.amount:
+                    raise ValueError("Incorrect refill amount received")
+                payments = self.config.BILLING_MODELS.REFILL_PAYMENT
+                assert payments is not None
+                await self.db.insert(
+                    [
+                        payments(
+                            user_id=self.user.id,
+                            metered_id=self.metered_id,
+                            stripe_payment_intent_id=intent.id,
+                            units=refill.units,
+                            amount=refill.amount,
+                            currency=refill.currency,
+                        )
+                    ]
+                )
+            elif intent.status in (
+                "requires_payment_method",
+                "requires_action",
+                "canceled",
+            ):
+                refill.failed = refill.enabled
+                refill.payment_method_id = None
+            else:
+                return
+            refill.pending_intent_id = None
+            await self.db.update([refill])
+
+
+async def handle_refill_event(
+    event: stripe.Event,
+    config: BillingConfig,
+    db: DBConnection,
+) -> None:
+    """Route only verified events matching an outstanding authorization or intent."""
+    table = config.BILLING_MODELS.AUTO_REFILL
+    if table is None:
+        return
+    if event.type == "checkout.session.completed":
+        reference = table.setup_session_id
+    elif event.type in (
+        "payment_intent.succeeded",
+        "payment_intent.payment_failed",
+        "payment_intent.canceled",
+    ):
+        reference = table.pending_intent_id
+    else:
+        return
+    object_id = event.data.object.id
+    rows = await db.exec(select(table).where(reference == object_id))
+    if not rows:
+        return
+    refill = rows[0]
+    user = await db.get(config.BILLING_MODELS.USER, refill.user_id)
+    if not user or not user.stripe_customer_id:
+        raise ValueError("Unknown refill customer")
+    account = Prepaid(config, db, user, refill.metered_id)
+    if event.type != "checkout.session.completed":
+        if not isinstance(event.data.object, stripe.PaymentIntent):
+            raise ValueError("Expected a payment intent")
+        await account._settle(event.data.object)
+        return
+    session = await stripe.checkout.Session.retrieve_async(
+        object_id,
+        expand=["setup_intent"],
+        api_key=config.STRIPE_API_KEY,
+    )
+    setup = session.setup_intent
+    if (
+        session.id != object_id
+        or session.mode != "setup"
+        or session.status != "complete"
+        or session.customer != user.stripe_customer_id
+        or session.client_reference_id != str(user.id)
+        or not isinstance(setup, stripe.SetupIntent)
+        or setup.customer != user.stripe_customer_id
+        or setup.status != "succeeded"
+        or setup.usage != "off_session"
+        or not isinstance(setup.payment_method, str)
+    ):
+        raise ValueError("Invalid auto-refill card setup")
+    async with db.transaction():
+        current = await account.refill_status(lock=True)
+        if not current or current.setup_session_id != session.id or current.failed:
+            return
+        if not current.enabled:
+            current.payment_method_id = setup.payment_method
+            await db.update([current])
+    await account.check_refill()

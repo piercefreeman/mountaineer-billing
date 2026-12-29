@@ -37,7 +37,7 @@ class LazyAdapter(Generic[ValidatedModel]):
         discriminator_field: str,
         package: str | None,
         label: str,
-    ):
+    ) -> None:
         self._registry = dict(registry)
         self._discriminator_field = discriminator_field
         self._package = package
@@ -226,7 +226,7 @@ class LazyPayloadBase:
 
 
 class LazyPayloadAnnotation:
-    def __init__(self, *, name: str, adapter: LazyAdapter[Any]):
+    def __init__(self, *, name: str, adapter: LazyAdapter[Any]) -> None:
         self.name = name
         self.adapter = adapter
 

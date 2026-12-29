@@ -1,4 +1,6 @@
-from datetime import datetime
+from calendar import monthrange
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, timedelta
 
 from fastapi import Depends
 from iceaxe import DBConnection, and_, func, or_, select
@@ -17,105 +19,55 @@ from mountaineer_billing.products import (
 
 
 def closest_billing_start(original_payment_date: datetime) -> datetime:
-    """
-    Given a payment date, returns the most recent billing start date to
-    the current date. Returns the current date if a new billing cycle starts
-    today.
+    """Find the latest monthly billing date, clipping to the last day of short months."""
+    today = datetime.now(UTC).date()
 
-    """
-    today = datetime.now()
-    billing_day = original_payment_date.day
+    def start_in_month(month: date) -> datetime:
+        _, last_day = monthrange(month.year, month.month)
+        return datetime(
+            month.year, month.month, min(original_payment_date.day, last_day)
+        )
 
-    def get_last_valid_date(year: int, month: int, day: int) -> datetime:
-        while True:
-            try:
-                return datetime(year, month, day)
-            except ValueError:
-                day -= 1
+    start = start_in_month(today)
+    if start.date() > today:
+        return start_in_month(today.replace(day=1) - timedelta(days=1))
+    return start
 
-    # Handle the current month
-    last_billing_start = get_last_valid_date(today.year, today.month, billing_day)
 
-    if last_billing_start > today:
-        # Handle the previous month
-        if today.month == 1:
-            last_billing_start = get_last_valid_date(today.year - 1, 12, billing_day)
+def cycle_usage_filter(
+    config: BillingConfig, resources: Sequence[models.ResourceAccess]
+) -> bool:
+    """Keep permanent debits across renewals and variable debits in active cycles."""
+    usage = config.BILLING_MODELS.METERED_USAGE
+    windows = []
+    for resource in resources:
+        start = resource.started_datetime
+        if resource.is_perpetual or start is None:
+            continue
+        end = resource.ended_datetime
+        if end is None:
+            # Open-ended plans refresh monthly on the original billing day.
+            windows.append(usage.metered_date >= closest_billing_start(start).date())
         else:
-            last_billing_start = get_last_valid_date(
-                today.year, today.month - 1, billing_day
+            windows.append(
+                and_(
+                    usage.metered_date >= start.date(), usage.metered_date <= end.date()
+                )
             )
-
-    return last_billing_start
+    return or_(usage.is_perpetual == True, *windows)  # noqa: E712
 
 
 async def get_user_metered_usage_cycle(
     config: BillingConfig = Depends(
         CoreDependencies.get_config_with_type(BillingConfig)
     ),
-    resources: list[models.ResourceAccess] = Depends(get_user_resources),
+    resources: Sequence[models.ResourceAccess] = Depends(get_user_resources),
     db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
     user: models.UserBillingMixin = Depends(AuthDependencies.require_valid_user),
 ) -> dict[MeteredIDBase, int]:
-    """
-    Retrieves the current metered usage for the user in the current cycle.
-
-    """
-
-    # Determine how each metered type is aggregated, either limited to the current
-    # billing cycle or across all billing cycles
-    # We ALWAYS get the perpetual metered usage, since this indicates that the
-    # user used up some one-off credits. One-off credits will always be returned
-    # in the allocation so they need to be mirrored in the user's usage.
-    relevant_date_windows: list[tuple[datetime, datetime | None]] = [
-        (resource.started_datetime, resource.ended_datetime)
-        for resource in resources
-        if resource.started_datetime is not None
-        and resource.ended_datetime is not None
-        and not resource.is_perpetual
-    ]
-
-    # Workaround for year-based billing. Right now we just take the last month,
-    # billed from the start of their cycle to the end of the month.
-    # This is a temporary solution until we can implement a more robust solution
-    relevant_date_windows += [
-        (closest_billing_start(resource.started_datetime), None)
-        for resource in resources
-        if resource.started_datetime is not None
-        and resource.ended_datetime is None
-        and not resource.is_perpetual
-    ]
-
-    relevant_date_filters = []
-    for start, end in relevant_date_windows:
-        current_filter = [
-            config.BILLING_MODELS.METERED_USAGE.metered_date >= start.date()
-        ]
-        if end is not None:
-            current_filter.append(
-                config.BILLING_MODELS.METERED_USAGE.metered_date <= end.date()
-            )
-        relevant_date_filters.append(and_(*current_filter))
-
-    metered_query = (
-        select(
-            (
-                config.BILLING_MODELS.METERED_USAGE.metered_id,
-                func.sum(config.BILLING_MODELS.METERED_USAGE.metered_usage),
-            )
-        )
-        .where(
-            config.BILLING_MODELS.METERED_USAGE.user_id == user.id,
-            or_(
-                *relevant_date_filters,
-                config.BILLING_MODELS.METERED_USAGE.is_perpetual == True,  # noqa: E712
-            ),
-        )
-        .group_by(config.BILLING_MODELS.METERED_USAGE.metered_id)
+    return await _usage_totals(
+        config, db_connection, user, cycle_usage_filter(config, resources)
     )
-
-    metered_results = await db_connection.exec(metered_query)
-
-    return {metered_id: total_usage for metered_id, total_usage in metered_results}
 
 
 async def get_user_metered_usage_all_time(
@@ -125,27 +77,22 @@ async def get_user_metered_usage_all_time(
     db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
     user: models.UserBillingMixin = Depends(AuthDependencies.require_valid_user),
 ) -> dict[MeteredIDBase, int]:
-    """
-    Retrieves the current metered usage for the user, across all metered types. We collect
-    the total usage for all time, for use in aggregation queries.
+    return await _usage_totals(config, db_connection, user)
 
-    """
-    metered_query = (
-        select(
-            (
-                config.BILLING_MODELS.METERED_USAGE.metered_id,
-                func.sum(config.BILLING_MODELS.METERED_USAGE.metered_usage),
-            )
-        )
-        .where(
-            config.BILLING_MODELS.METERED_USAGE.user_id == user.id,
-        )
-        .group_by(config.BILLING_MODELS.METERED_USAGE.metered_id)
+
+async def _usage_totals(
+    config: BillingConfig,
+    db_connection: DBConnection,
+    user: models.UserBillingMixin,
+    *filters: bool,
+) -> dict[MeteredIDBase, int]:
+    usage = config.BILLING_MODELS.METERED_USAGE
+    rows = await db_connection.exec(
+        select((usage.metered_id, func.sum(usage.metered_usage)))
+        .where(usage.user_id == user.id, *filters)
+        .group_by(usage.metered_id)
     )
-
-    metered_results = await db_connection.exec(metered_query)
-
-    return {metered_id: total_usage for metered_id, total_usage in metered_results}
+    return {meter: int(total) for meter, total in rows}
 
 
 def get_user_metered_usage(

@@ -1,12 +1,11 @@
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi import Request
 from freezegun import freeze_time
 from iceaxe import DBConnection
 from iceaxe.mountaineer import DatabaseDependencies
-from pydantic import BaseModel
 
 from mountaineer.dependencies import get_function_dependencies
 
@@ -57,14 +56,14 @@ async def test_get_user_metered_usage_all_time(
     mock_request: Request,
     db_connection: DBConnection,
     metered_items: list[MeteredTestCaseDefinition],
-    expected_usage: dict[models.MeteredID, float],
-):
+    expected_usage: dict[models.MeteredID, int],
+) -> None:
     await db_connection.insert(
         [
             models.MeteredUsage(
                 metered_id=metered_item.metered_id,
                 metered_usage=metered_item.current_usage,
-                metered_date=(datetime.now(timezone.utc) + metered_item.offset).date(),
+                metered_date=(datetime.now(UTC) + metered_item.offset).date(),
                 user_id=user.id,
             )
             for metered_item in metered_items
@@ -81,6 +80,7 @@ async def test_get_user_metered_usage_all_time(
         result = await get_user_metered_usage_all_time(**values)
 
     assert result == expected_usage
+    assert all(isinstance(count, int) for count in result.values())
 
 
 @pytest.mark.asyncio
@@ -137,11 +137,11 @@ async def test_get_user_metered_usage_cycle(
     db_connection: DBConnection,
     resource_grant_date: timedelta,
     metered_items: list[MeteredTestCaseDefinition],
-    expected_usage: dict[models.MeteredID, float],
-):
+    expected_usage: dict[models.MeteredID, int],
+) -> None:
     # Assume the user has an active subscription
     resource_access_grant = models.ResourceAccess(
-        started_datetime=datetime.now(timezone.utc) + resource_grant_date,
+        started_datetime=datetime.now(UTC) + resource_grant_date,
         is_perpetual=False,
         stripe_price_id=None,
         stripe_product_id=None,
@@ -156,7 +156,7 @@ async def test_get_user_metered_usage_cycle(
             models.MeteredUsage(
                 metered_id=metered_item.metered_id,
                 metered_usage=metered_item.current_usage,
-                metered_date=(datetime.now(timezone.utc) + metered_item.offset).date(),
+                metered_date=(datetime.now(UTC) + metered_item.offset).date(),
                 user_id=user.id,
             )
             for metered_item in metered_items
@@ -173,61 +173,40 @@ async def test_get_user_metered_usage_cycle(
         result = await get_user_metered_usage_cycle(**values)
 
     assert result == expected_usage
+    assert all(isinstance(count, int) for count in result.values())
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "rollup_type, expected_value",
     [
-        (RollupType.AGGREGATE, 15.0),
-        (RollupType.CURRENT_CYCLE, 5.0),
+        (RollupType.AGGREGATE, 15),
+        (RollupType.CURRENT_CYCLE, 5),
     ],
 )
 async def test_get_user_metered_usage(
+    config: models.AppConfig,
     mock_request: Request,
     rollup_type: RollupType,
-    expected_value: float,
-):
-    """
-    Test that we correctly choose between the different types of rollups
-    depending on the global config for the metered item.
-
-    """
-
-    # Technically not a configuration class, but we just need it to override
-    # our BILLING_METERED object in the same way
-    class MockConfig(BaseModel):
-        BILLING_METERED: dict[models.MeteredID, MeteredDefinition] = {
-            models.MeteredID.ITEM_GENERATION: MeteredDefinition(
-                usage_rollup=rollup_type,
-            )
-        }
-
-    config = MockConfig()
-
+    expected_value: int,
+) -> None:
+    meter = models.MeteredID.ITEM_GENERATION
     async with get_function_dependencies(
         callable=BillingDependencies.get_user_metered_usage,
         request=mock_request,
         dependency_overrides={
-            get_user_metered_usage_cycle: lambda: {
-                models.MeteredID.ITEM_GENERATION: 5,
-            },
-            get_user_metered_usage_all_time: lambda: {
-                models.MeteredID.ITEM_GENERATION: 15,
-            },
+            get_user_metered_usage_cycle: lambda: {meter: 5},
+            get_user_metered_usage_all_time: lambda: {meter: 15},
         },
     ) as values:
-        result = BillingDependencies.get_user_metered_usage(
-            **{
-                **values,
-                # Must be overridden here instead of in the dependency_overrides
-                # since get_config_with_type() is a dynamic generator function
-                # whose signature will change
-                "config": config,  # type: ignore
+        values["config"] = config.model_copy(
+            update={
+                "BILLING_METERED": {meter: MeteredDefinition(usage_rollup=rollup_type)}
             }
         )
+        result = BillingDependencies.get_user_metered_usage(**values)
 
-    assert result == {models.MeteredID.ITEM_GENERATION: expected_value}
+    assert result == {meter: expected_value}
 
 
 @pytest.mark.parametrize(
@@ -253,7 +232,7 @@ def test_closest_billing_start(
     original_payment_date: datetime,
     simulated_today: datetime,
     expected_result: datetime,
-):
+) -> None:
     with freeze_time(simulated_today):
         result = closest_billing_start(original_payment_date)
         assert result == expected_result

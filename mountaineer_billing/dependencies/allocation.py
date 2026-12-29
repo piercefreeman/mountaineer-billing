@@ -1,8 +1,10 @@
 from collections import defaultdict
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from decimal import Decimal
 
 from fastapi import Depends
-from iceaxe import DBConnection, and_, or_, select
+from iceaxe import DBConnection, column, or_, select
 from iceaxe.mountaineer import DatabaseDependencies
 from pydantic import BaseModel
 
@@ -14,7 +16,6 @@ from mountaineer_billing.config import BillingConfig
 from mountaineer_billing.products import (
     LicensedProduct,
     MeteredIDBase,
-    ProductIDBase,
 )
 
 
@@ -24,26 +25,12 @@ async def get_user_resources(
     ),
     db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
     user: models.UserBillingMixin = Depends(AuthDependencies.require_valid_user),
-):
-    # Get all of the allowed resources for this user
-    # We only count active resources
-    resource_query = (
-        select(config.BILLING_MODELS.RESOURCE_ACCESS)
-        .where(
-            config.BILLING_MODELS.RESOURCE_ACCESS.user_id == user.id,
-        )
-        .where(
-            or_(
-                (
-                    config.BILLING_MODELS.RESOURCE_ACCESS.ended_datetime == None  # noqa
-                ),
-                and_(
-                    config.BILLING_MODELS.RESOURCE_ACCESS.ended_datetime != None,  # noqa
-                    config.BILLING_MODELS.RESOURCE_ACCESS.ended_datetime  # type: ignore
-                    > datetime.now(timezone.utc),
-                ),
-            )
-        )
+) -> list[models.ResourceAccess]:
+    resource = config.BILLING_MODELS.RESOURCE_ACCESS
+    end = column(resource.ended_datetime)
+    resource_query = select(resource).where(
+        resource.user_id == user.id,
+        or_(end.is_(None), end > datetime.now(UTC)),
     )
     return await db_connection.exec(resource_query)
 
@@ -57,7 +44,7 @@ class CapacityAllocation(BaseModel):
     variable: int = 0
 
     @property
-    def total(self):
+    def total(self) -> int:
         return self.perpetual + self.variable
 
 
@@ -65,40 +52,29 @@ def get_user_allocation_metered(
     config: BillingConfig = Depends(
         CoreDependencies.get_config_with_type(BillingConfig)
     ),
-    resources: list[models.ResourceAccess] = Depends(get_user_resources),
-):
-    """
-    MeteredIDs can be shared across multiple resources that the user currently has
-    access to, for instance the credits provided by their baseline subscription plus
-    additional credits that are purchased as one-offs. This function aggregates the total
-    number of meteredids that the user has access to at the present moment.
-
-    """
-    # Determine the resources that are relevant to this metered type
-    # The unit of the resource effectively equates to the amount of relevant products
-    product_id_units: defaultdict[ProductIDBase, float] = defaultdict(float)
+    resources: Sequence[models.ResourceAccess] = Depends(get_user_resources),
+) -> dict[MeteredIDBase, CapacityAllocation]:
+    """Sum renewable and permanent grants separately for each meter."""
+    products = {
+        product.id: product
+        for product in config.BILLING_PRODUCTS
+        if isinstance(product, LicensedProduct)
+    }
+    perpetual: defaultdict[MeteredIDBase, Decimal] = defaultdict(Decimal)
+    variable: defaultdict[MeteredIDBase, Decimal] = defaultdict(Decimal)
     for resource in resources:
-        product_id_units[resource.product_id] += resource.prorated_usage
-
-    # Now we determine what their overall metered object allocation is
-    # The only types of products with count-down allocations are LicensedProducts
-    metered_allocation: defaultdict[MeteredIDBase, float] = defaultdict(float)
-    for product in config.BILLING_PRODUCTS:
-        if product.id not in product_id_units:
+        product = products.get(resource.product_id)
+        if product is None:
             continue
-        if not isinstance(product, LicensedProduct):
-            continue
-        for metered in product.entitlements:
-            metered_allocation[metered.asset] += (
-                product_id_units[product.id] * metered.quantity
-            )
+        allocation = perpetual if resource.is_perpetual else variable
+        # Truncate once per meter. Binary floats can turn 58% of 50 into 28.
+        fraction = Decimal(str(resource.prorated_usage))
+        for entitlement in product.entitlements:
+            allocation[entitlement.asset] += fraction * entitlement.quantity
 
     return {
-        metered_id: CapacityAllocation(
-            perpetual=0,
-            variable=int(
-                metered_allocation.get(metered_id, 0),
-            ),
+        meter: CapacityAllocation(
+            perpetual=int(perpetual[meter]), variable=int(variable[meter])
         )
-        for metered_id in config.BILLING_METERED
+        for meter in config.BILLING_METERED
     }

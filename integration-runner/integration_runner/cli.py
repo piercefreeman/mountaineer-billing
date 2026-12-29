@@ -29,7 +29,7 @@ from integration_runner.models import (
 )
 from mountaineer_billing import BillingDependencies
 from mountaineer_billing.cli.main import run_with_db_connection
-from mountaineer_billing.cli.sync_up import BillingSync
+from mountaineer_billing.cli.sync_up import BillingSync, SyncDiff
 from mountaineer_billing.config import BillingConfig
 from mountaineer_billing.enums import PriceBillingInterval, SyncStatus
 from mountaineer_billing.products import PriceIDBase, ProductIDBase
@@ -40,7 +40,7 @@ class IntegrationRunSummary:
     checkout_url: str
     final_url: str
     video_path: Path | None
-    billing_summary: "MaterializedBillingSummary"
+    billing_summary: MaterializedBillingSummary
 
 
 @dataclass(frozen=True)
@@ -117,7 +117,7 @@ async def _reset_local_schema(
 
 
 class AutoApproveBillingSync(BillingSync):
-    async def _confirm_changes(self, sync_diff) -> bool:  # type: ignore[override]
+    async def _confirm_changes(self, sync_diff: SyncDiff) -> bool:
         return True
 
 

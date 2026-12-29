@@ -1,54 +1,53 @@
 import asyncio
+from collections.abc import Callable
+from functools import wraps
 from inspect import iscoroutinefunction
 from random import uniform
 from time import sleep
-from typing import Type
+from typing import ParamSpec, TypeVar, cast
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 def backoff_fn(
     *,
     max_tries: int,
-    exceptions: tuple[Type[Exception], ...] = (Exception,),
+    exceptions: tuple[type[Exception], ...] = (Exception,),
     start_sleep_time: float = 1.0,
     factor: int = 2,
     max_jitter: float = 0.5,
-):
-    """
-    Simple exponential backoff implementation with jitter.
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Retry a synchronous or asynchronous call with exponential backoff and jitter."""
+    if max_tries < 1:
+        raise ValueError("max_tries must be positive")
 
-    """
-
-    def decorator(func):
+    def decorator(func: Callable[P, R]) -> Callable[P, R]:
         if iscoroutinefunction(func):
 
-            async def wrapper(*args, **kwargs):
-                attempts = 0
-                sleep_time = start_sleep_time
-                while attempts < max_tries:
+            @wraps(func)
+            async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> object:
+                delay = start_sleep_time
+                for _ in range(1, max_tries):
                     try:
                         return await func(*args, **kwargs)
                     except exceptions:
-                        attempts += 1
-                        if attempts == max_tries:
-                            raise
-                        jitter = uniform(0, max_jitter)
-                        await asyncio.sleep(sleep_time + jitter)
-                        sleep_time *= factor
-        else:
+                        await asyncio.sleep(delay + uniform(0, max_jitter))
+                        delay *= factor
+                return await func(*args, **kwargs)
 
-            def wrapper(*args, **kwargs):
-                attempts = 0
-                sleep_time = start_sleep_time
-                while attempts < max_tries:
-                    try:
-                        return func(*args, **kwargs)
-                    except exceptions:
-                        attempts += 1
-                        if attempts == max_tries:
-                            raise
-                        jitter = uniform(0, max_jitter)
-                        sleep(sleep_time + jitter)
-                        sleep_time *= factor
+            return cast(Callable[P, R], async_wrapper)
+
+        @wraps(func)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            delay = start_sleep_time
+            for _ in range(1, max_tries):
+                try:
+                    return func(*args, **kwargs)
+                except exceptions:
+                    sleep(delay + uniform(0, max_jitter))
+                    delay *= factor
+            return func(*args, **kwargs)
 
         return wrapper
 

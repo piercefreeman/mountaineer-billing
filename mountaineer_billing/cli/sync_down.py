@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from time import monotonic
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 import stripe
 from iceaxe import DBConnection
@@ -28,42 +29,42 @@ from mountaineer_billing.daemons.reload_stripe_object import (
 )
 
 
-def list_charges(**kwargs: Any) -> Any:
+def list_charges(**kwargs: Any) -> stripe.ListObject[stripe.Charge]:
     return stripe.Charge.list(**kwargs)
 
 
-def list_checkout_sessions(**kwargs: Any) -> Any:
-    return cast(Any, stripe.checkout.Session).list(**kwargs)
+def list_checkout_sessions(**kwargs: Any) -> stripe.ListObject[stripe.checkout.Session]:
+    return stripe.checkout.Session.list(**kwargs)
 
 
-def list_customers(**kwargs: Any) -> Any:
+def list_customers(**kwargs: Any) -> stripe.ListObject[stripe.Customer]:
     return stripe.Customer.list(**kwargs)
 
 
-def list_invoices(**kwargs: Any) -> Any:
+def list_invoices(**kwargs: Any) -> stripe.ListObject[stripe.Invoice]:
     return stripe.Invoice.list(**kwargs)
 
 
-def list_payment_intents(**kwargs: Any) -> Any:
+def list_payment_intents(**kwargs: Any) -> stripe.ListObject[stripe.PaymentIntent]:
     return stripe.PaymentIntent.list(**kwargs)
 
 
-def list_prices(**kwargs: Any) -> Any:
+def list_prices(**kwargs: Any) -> stripe.ListObject[stripe.Price]:
     return stripe.Price.list(**kwargs)
 
 
-def list_products(**kwargs: Any) -> Any:
+def list_products(**kwargs: Any) -> stripe.ListObject[stripe.Product]:
     return stripe.Product.list(**kwargs)
 
 
-def list_subscriptions(**kwargs: Any) -> Any:
+def list_subscriptions(**kwargs: Any) -> stripe.ListObject[stripe.Subscription]:
     return stripe.Subscription.list(**kwargs)
 
 
 @dataclass(frozen=True)
 class StripeObjectEndpoint:
     object_type: str
-    list_callable: Callable[..., Any]
+    list_callable: Callable[..., stripe.ListObject[Any]]
     request_params: tuple[dict[str, Any], ...] = ({},)
 
 
@@ -114,7 +115,7 @@ class SyncDownSummary(BaseModel):
 
 
 class StripeSyncDown:
-    def __init__(self, config: BillingConfig):
+    def __init__(self, config: BillingConfig) -> None:
         self.config = config
         self.pagination_limit = 50
         self.api_version = stripe.api_version
@@ -229,7 +230,9 @@ class StripeSyncDown:
         )
         return summary
 
-    def _iter_remote_objects(self, endpoint: StripeObjectEndpoint):
+    def _iter_remote_objects(
+        self, endpoint: StripeObjectEndpoint
+    ) -> Iterator[stripe.StripeObject]:
         for request_params in endpoint.request_params:
             list_response = endpoint.list_callable(
                 limit=self.pagination_limit,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -21,7 +22,7 @@ if str(RUNNER_PROJECT_ROOT) not in sys.path:
 
 
 @pytest.fixture(autouse=True)
-def clear_registered_config() -> None:
+def clear_registered_config() -> Iterator[None]:
     unregister_config()
     try:
         yield
@@ -83,7 +84,9 @@ def test_integration_runner_command_creates_checkout_and_reports_video_path(
         projection_status=SyncStatus.CLEAN,
     )
 
-    async def mock_run_with_db_connection(*, config, handler):
+    async def run_with_fake_db(
+        *, config: SimpleNamespace, handler: Callable[[object], Awaitable[object]]
+    ) -> object:
         return await handler(fake_db_connection)
 
     with (
@@ -93,7 +96,7 @@ def test_integration_runner_command_creates_checkout_and_reports_video_path(
         ) as mock_get_runner_config,
         patch(
             "integration_runner.cli.run_with_db_connection",
-            new=AsyncMock(side_effect=mock_run_with_db_connection),
+            new=AsyncMock(side_effect=run_with_fake_db),
         ) as mock_run_with_db_connection,
         patch(
             "integration_runner.cli._reset_local_schema",

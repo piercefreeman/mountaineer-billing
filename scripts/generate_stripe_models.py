@@ -17,7 +17,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
+from multiprocessing.pool import Pool
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -458,7 +460,7 @@ def _render_package_root_init() -> str:
     )
 
 
-def _iter_schema_refs(value: Any):
+def _iter_schema_refs(value: Any) -> Iterator[str]:
     if isinstance(value, dict):
         ref = value.get("$ref")
         if isinstance(ref, str):
@@ -976,7 +978,7 @@ def _local_cpu_count() -> int:
         return 1
 
 
-def _pool_factory(*, processes: int):
+def _pool_factory(*, processes: int) -> Pool:
     if sys.platform != "win32":
         try:
             return multiprocessing.get_context("fork").Pool(processes=processes)

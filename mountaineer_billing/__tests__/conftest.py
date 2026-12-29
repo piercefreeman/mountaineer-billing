@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from warnings import filterwarnings
 
 import asyncpg
@@ -40,7 +41,7 @@ async def reset_public_schema(db_connection: DBConnection) -> None:
 
 
 @pytest.fixture(autouse=True)
-def config():
+def config() -> models.AppConfig:
     """
     Test-time configuration. Set to auto-use the fixture so that the configuration
     is mounted and exposed to the dependency injection framework in all tests.
@@ -64,6 +65,7 @@ def config():
             RESOURCE_ACCESS=models.ResourceAccess,
             SUBSCRIPTION=models.Subscription,
             METERED_USAGE=models.MeteredUsage,
+            USAGE_OPERATION=models.UsageOperation,
             PAYMENT=models.Payment,
             PRODUCT_PRICE=models.ProductPrice,
             CHECKOUT_SESSION=models.CheckoutSession,
@@ -75,13 +77,11 @@ def config():
         BILLING_METERED=models.BILLING_METERED,
         STRIPE_API_KEY="",
         STRIPE_WEBHOOK_SECRET="",
-        # Ignore the actual defaults
-        _env_file=".env.test",  # pyright: ignore
     )
 
 
 @pytest_asyncio.fixture
-async def db_connection(config: models.AppConfig):
+async def db_connection(config: models.AppConfig) -> AsyncIterator[DBConnection]:
     db_connection = DBConnection(
         await asyncpg.connect(
             host=config.POSTGRES_HOST,
@@ -102,7 +102,7 @@ async def db_connection(config: models.AppConfig):
 
 
 @pytest_asyncio.fixture
-async def user(db_connection: DBConnection):
+async def user(db_connection: DBConnection) -> models.User:
     # Setup the resource allocation objects to grant the user permission to access
     # a particular resource
     user = models.User(
@@ -114,7 +114,7 @@ async def user(db_connection: DBConnection):
 
 
 @pytest.fixture
-def user_api(config: models.AppConfig, user: models.User):
+def user_api(config: models.AppConfig, user: models.User) -> str:
     raw_key = authorize_user(
         user_id=user.id,
         auth_config=config,
@@ -124,7 +124,7 @@ def user_api(config: models.AppConfig, user: models.User):
 
 
 @pytest.fixture(autouse=True)
-def ignore_warnings():
+def ignore_warnings() -> None:
     # Fix for:
     # ResourceWarning: unclosed <socket.socket fd=19, family=30, type=1, proto=6, laddr=('::1', 55296, 0, 0), raddr=('::1', 5434, 0, 0)>
     # Sometimes caused by hanging sqlalchemy connections
