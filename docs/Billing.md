@@ -237,6 +237,23 @@ the billing model:
 - users expect paid top-ups to act like overflow protection, not to disappear
   while their plan quota is still sitting unused
 
+## Prepaid credits
+
+If an action should spend only purchased credits, use
+[`Prepaid`](Prepaid.md) consistently for that meter. A new account starts
+at zero. Buying a 50-credit pack adds 50 permanent units. Spending 12 leaves
+38, even if the account also has a monthly allowance. The monthly allowance
+stays untouched.
+
+`Prepaid.balance()` adds the permanent grants in `ResourceAccess` and the
+settled units in `RefillPayment`, then subtracts permanent `MeteredUsage`.
+The displayed balance has a floor of zero. A pending payment adds nothing.
+
+Auto-refill is optional. `AutoRefill` stores the user's authorization and
+agreed terms for the meter. A successful refill creates one `RefillPayment`
+per payment intent. Back up both tables along with usage and any local
+grants. Rebuilding Stripe projections alone cannot restore this state.
+
 ## Why The App Reads Projections Instead Of Stripe
 
 Stripe's object model is rich, but it is not the easiest model to build product
