@@ -8,6 +8,7 @@ from typing import Any, TypeGuard, TypeVar
 import click
 from iceaxe import DBConnection
 from iceaxe.mountaineer import DatabaseConfig, DatabaseDependencies
+from rich.console import Console
 
 from mountaineer import Depends
 from mountaineer.config import (
@@ -212,10 +213,12 @@ async def stripe_sync_materialize_command(
     *,
     config_import_path: str | None,
 ) -> None:
+    """Queue subscription rebuilds in Waymark and return after submission."""
     config = load_sync_config(config_import_path)
 
     async def handler(db_connection: DBConnection) -> None:
-        await StripeSyncMaterialize(config=config).materialize_users(db_connection)
+        sync = StripeSyncMaterialize(config=config, console=Console(stderr=True))
+        await sync.materialize_users(db_connection)
 
     await run_with_db_connection(config=config, handler=handler)
 
