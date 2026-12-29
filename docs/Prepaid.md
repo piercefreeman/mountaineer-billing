@@ -41,21 +41,8 @@ BILLING_PRODUCTS = [CREDIT_PACK]
 
 ## Prepare the database
 
-For manual purchases, migrate the standard tables. If you're upgrading,
-generate an Iceaxe migration for the new nullable JSON columns
-`StripeObject.prepaid_terms` and `ResourceAccess.prepaid_units`. Apply it
-before starting the updated server and workers. Existing rows can keep
-both fields empty.
-
-Only purchases started with `Prepaid.checkout()` have fixed terms. Older
-checkouts and purchases made through `checkout_builder` still use the catalog.
-Keep old product and meter IDs available. If you previously granted credits
-in a custom webhook, back up the grants and usage, import the historical
-Checkout sessions with `billing-sync down` and reconcile balances before
-switching traffic. Rebuilding a customer replaces Stripe-backed grants.
-
-To offer auto-refill, add these two classes to
-`myapp/models.py` before generating your migration.
+Manual purchases use the standard billing tables. To offer auto-refill,
+add these two classes to `myapp/models.py`.
 
 ```python
 class AutoRefill(billing_models.AutoRefill[MeteredID], TableBase): ...
@@ -69,8 +56,7 @@ AUTO_REFILL=models.AutoRefill,
 REFILL_PAYMENT=models.RefillPayment,
 ```
 
-Apply the migration using your app's usual Iceaxe workflow. Adding these
-tables leaves refills **off** for every account.
+Auto-refill stays **off** until the user opts in.
 
 ## Connect Stripe in test mode
 
@@ -228,11 +214,9 @@ async def buy(account: Account, purchase_id: UUID):
     return RedirectResponse(url, status_code=303)
 ```
 
-Checkout accepts one positive-priced, one-time pack for the account's
-meter. The server records the agreed price and units before returning the
-URL. It also saves a copy in Stripe Checkout metadata so a fresh Stripe
-import can recover the pack after a catalog change. Preserve this metadata
-and back up the local mirror. A mismatch with the saved offer stops fulfillment.
+`Prepaid.checkout()` accepts one paid pack for the account's meter. It saves
+the price and number of credits before returning the URL. Later catalog
+changes leave the purchase unchanged.
 
 ## Charge for work
 

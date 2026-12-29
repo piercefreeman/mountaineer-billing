@@ -398,9 +398,6 @@ The signed webhook and Waymark workers grant the units once payment is
 verified. Refresh `await credits.balance()` after Checkout. Changing the
 catalog later leaves the purchased units intact.
 
-**Upgrading an existing app?** Apply the [two nullable column additions](docs/Prepaid.md#prepare-the-database)
-before deploying the new app and workers.
-
 To spend credits, check the balance and record the actual cost after work.
 
 ```python
@@ -429,16 +426,14 @@ By default, an oversized debit raises `ResourceExhausted`. Set
 unit count to account for the difference.
 
 Use this API consistently for a prepaid meter. It counts only permanent
-grants, settled refills and usage with `is_perpetual=True`. Before moving an
-existing meter over, reconcile any historical one-time usage recorded as
-variable quota. Rebuilding a customer's Stripe projection preserves local
+grants, settled refills and usage with `is_perpetual=True`.
+Rebuilding a customer's Stripe projection preserves local
 grants that have neither a Stripe price ID nor a subscription ID.
 
 #### Optional card refills
 
-Refills are off by default. To support them, add two concrete tables,
-pass them to `BillingModels` as `AUTO_REFILL` and `REFILL_PAYMENT`, and apply
-your application's database migration.
+Refills are off by default. To support them, add two concrete tables and
+pass them to `BillingModels` as `AUTO_REFILL` and `REFILL_PAYMENT`.
 
 ```python
 class AutoRefill(billing_models.AutoRefill[MeteredID], TableBase): ...
