@@ -1,4 +1,5 @@
 from iceaxe.mountaineer import DatabaseConfig
+from pydantic_settings import SettingsConfigDict
 
 from mountaineer import ConfigBase
 from mountaineer_auth import AuthConfig, models as auth_models
@@ -23,7 +24,7 @@ from mountaineer_billing.products import (
 
 
 class AppConfig(ConfigBase, AuthConfig, BillingConfig, DatabaseConfig):
-    pass
+    model_config = SettingsConfigDict(env_file=".env.test")
 
 
 class PriceID(PriceIDBase):

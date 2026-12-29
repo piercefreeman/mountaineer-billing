@@ -1,25 +1,24 @@
 # Stripe Types
 
-Stripe provides an OpenAPI definition that lets clients generate native-language bindings for their objects. Which is great! Less great is that their API changes
-with some frequency and we want to statically prove that `mountaineer-billing` works across the whole set of APIs that we support. For this reason we basically
-want to always use a polymorphic definition of the Stripe values. Consider for subscriptions:
+Each supported Stripe API version has its own generated Pydantic models. Use
+the aliases in `mountaineer_billing.stripe.types` to work with all versions.
+For example, every supported subscription has an `id` field.
 
 ```python
-fn has_right_subscription(subscription: StripeSubscription):
-    ...
+from mountaineer_billing.stripe.types import StripeSubscriptionPayload
+
+
+def subscription_id(subscription: StripeSubscriptionPayload) -> str | None:
+    return subscription.id if subscription is not None else None
 ```
 
-Behind the scenes we actually have something like: `StripeSubscription = StripeSubscriptionV1 | StripeSubscriptionV2 | StripeSubscriptionV3 | etc.`.
+Use direct attribute access for shared fields. If Stripe moves a field, as
+it did with `current_period_start` on subscriptions, isolate the version
+difference in a helper and test both payload shapes.
 
-If we try to access a value on subscription that is only valid in some of these API versions, `ty` will throw an error and force us to build more robust
-access patterns for this field.
-
-Because of this polymorphic need, we need two things from Stripe payload typing that pull in opposite directions:
-
-1. Static type checking should see all supported Stripe API versions at once so our code is forced to stay compatible across versions.
-2. Runtime import cost should stay low, because eagerly importing every generated Stripe model package is expensive because of the amount of helper objects they have as part of their API.
-
-Our solution is to separate the static typing story from the runtime validation story.
+Run `make ci-lint` to check formatting, annotations, and types. The type
+checker covers the library, the tests, and the versioned aliases. It skips
+checking the generated model files themselves.
 
 ## Goal
 

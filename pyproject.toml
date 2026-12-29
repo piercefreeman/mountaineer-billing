@@ -71,9 +71,7 @@ combine-as-imports = true
 mountaineer = ["mountaineer", "mountaineer_auth"]
 
 [tool.ruff.lint]
-# Enable Pyflakes (`F`) and a subset of the pycodestyle (`E`)  codes by default.
-# Disable print statements
-select = ["E4", "E7", "E9", "F", "I001", "T201"]
+select = ["E4", "E7", "E9", "F", "I001", "T201", "ANN0", "ANN2", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["mountaineer_billing/__tests__"]

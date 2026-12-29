@@ -141,7 +141,7 @@ class LoggingSyncDownReporter:
 class RichSyncDownReporter(AbstractContextManager["RichSyncDownReporter"]):
     """Terminal progress reporter for the interactive `billing-sync down` command."""
 
-    def __init__(self, *, console: Console | None = None):
+    def __init__(self, *, console: Console | None = None) -> None:
         self.console = console or Console(stderr=True)
         self.progress = Progress(
             SpinnerColumn(style="cyan"),

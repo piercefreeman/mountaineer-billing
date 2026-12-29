@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Iterator
 from io import StringIO
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -22,10 +23,10 @@ from mountaineer_billing.enums import PriceBillingInterval, SyncStatus
 
 
 class FakeListResponse:
-    def __init__(self, objects: list[object]):
+    def __init__(self, objects: list[object]) -> None:
         self._objects = objects
 
-    def auto_paging_iter(self):
+    def auto_paging_iter(self) -> Iterator[object]:
         return iter(self._objects)
 
 
@@ -335,7 +336,9 @@ def test_sync_down_command_invokes_batch_driver_with_rich_reporter(
     reporter_context.__enter__.return_value = fake_reporter
     reporter_context.__exit__.return_value = None
 
-    async def mock_run_with_db_connection(*, config, handler):
+    async def mock_run_with_db_connection(
+        *, config: models.AppConfig, handler: Callable[[object], Awaitable[None]]
+    ) -> None:
         return await handler(fake_db_connection)
 
     with (

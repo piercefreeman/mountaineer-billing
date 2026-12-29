@@ -18,7 +18,7 @@ class MaterializeSyncSummary(BaseModel):
 
 
 class StripeSyncMaterialize:
-    def __init__(self, config: BillingConfig):
+    def __init__(self, config: BillingConfig) -> None:
         self.config = config
 
     async def materialize_users(

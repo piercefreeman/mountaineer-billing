@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
-from typing import Any, Callable
+from typing import Any
 
 from integration_runner.dom import write_page_dom_summary
 

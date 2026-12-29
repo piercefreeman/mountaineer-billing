@@ -38,7 +38,7 @@ from mountaineer_billing.cli.sync_up import (
 )
 def test_product_equality_ignores_id(
     product_a: RemoteProduct, product_b: RemoteProduct, expected_equality: bool
-):
+) -> None:
     """
     We use equality override operators to determine whether we need
     to update an object.
@@ -120,7 +120,7 @@ def test_product_equality_ignores_id(
 )
 def test_price_equality_ignores_id(
     price_a: RemotePrice, price_b: RemotePrice, expected_equality: bool
-):
+) -> None:
     """
     We use equality override operators to determine whether we need
     to update an object.
@@ -133,7 +133,7 @@ def test_price_equality_ignores_id(
 async def test_calculate_sync_diff_empty_remote(
     config: models.AppConfig,
     db_connection: DBConnection,
-):
+) -> None:
     """
     Test calculating sync diff when we have no remote stripe products.
     """
@@ -164,7 +164,7 @@ async def test_calculate_sync_diff_empty_remote(
 async def test_calculate_sync_diff_existing_remote(
     config: models.AppConfig,
     db_connection: DBConnection,
-):
+) -> None:
     """
     Test calculating sync diff when remote products already exist.
     """
@@ -233,7 +233,7 @@ async def test_calculate_sync_diff_existing_remote(
 async def test_sync_products_dry_run(
     config: models.AppConfig,
     db_connection: DBConnection,
-):
+) -> None:
     """
     Test that dry run mode doesn't make any changes.
     """
@@ -266,14 +266,16 @@ async def test_sync_products_dry_run(
 async def test_sync_products_with_confirmation(
     config: models.AppConfig,
     db_connection: DBConnection,
-):
+) -> None:
     """
     Test sync with user confirmation.
     """
     current_product_id = 0
     current_price_id = 0
 
-    def create_product_side_effect(name: str, metadata: dict[str, str], **kwargs):
+    def create_product_side_effect(
+        name: str, metadata: dict[str, str], **kwargs: object
+    ) -> stripe.Product:
         nonlocal current_product_id
         current_product_id += 1
 
@@ -292,12 +294,12 @@ async def test_sync_products_with_confirmation(
         currency: str,
         recurring: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
-        **kwargs,
-    ):
+        **kwargs: object,
+    ) -> stripe.Price:
         nonlocal current_price_id
         current_price_id += 1
 
-        price_obj = {
+        price_obj: dict[str, object] = {
             "id": f"price_{current_price_id}",
             "product": product,
             "unit_amount": unit_amount,
@@ -347,7 +349,7 @@ async def test_sync_products_with_confirmation(
 async def test_sync_products_user_cancels(
     config: models.AppConfig,
     db_connection: DBConnection,
-):
+) -> None:
     """
     Test that sync is cancelled when user declines.
     """
@@ -381,7 +383,7 @@ async def test_sync_products_user_cancels(
 async def test_store_price_mapping_avoids_duplicates(
     config: models.AppConfig,
     db_connection: DBConnection,
-):
+) -> None:
     """
     Test that price mappings aren't duplicated when they already exist.
     """
@@ -409,7 +411,7 @@ async def test_store_price_mapping_avoids_duplicates(
 
 
 @pytest.mark.asyncio
-async def test_sync_diff_model():
+async def test_sync_diff_model() -> None:
     """
     Test that the SyncDiff model works correctly.
     """

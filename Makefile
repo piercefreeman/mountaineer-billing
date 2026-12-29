@@ -30,13 +30,11 @@ define run_ruff_ci
 	echo "=== ruff validation completed successfully for $(1) ===";
 endef
 
-# Define a function to run ty on the package source tree.
-# The generated Stripe models and test suite are excluded because ty produces
-# low-signal diagnostics there today.
+# Check the package and tests, including the aliases that reference generated models.
 # Usage: $(call run_ty,<directory>)
 define run_ty
 	@echo "\n=== Running ty on $(1) ==="; \
-	uv run ty check --project . --exclude 'mountaineer_billing/stripe/**' --exclude 'mountaineer_billing/__tests__/**' $(1) || { echo "FAILED: ty in $(1)"; exit 1; }; \
+	uv run ty check --project . --exclude 'mountaineer_billing/stripe/v*/**' $(1) || { echo "FAILED: ty in $(1)"; exit 1; }; \
 	echo "=== ty completed successfully for $(1) ===";
 endef
 
