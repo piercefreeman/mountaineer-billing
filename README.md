@@ -374,10 +374,31 @@ async def billing_summary(
 See the [step-by-step guide](docs/Prepaid.md) for authenticated routes,
 Stripe test mode and expected balances after each action.
 
-Use `Prepaid` for work whose final cost is measured after it runs. The
-balance starts at zero. A paid one-time Checkout purchase grants permanent
-units from the catalog. Subscription quota stays separate. Pick an integer
-unit and convert your costs into those units in the application.
+Use `Prepaid` for work whose final cost is measured after it runs. Pick an
+integer unit and convert your costs into those units in the application.
+The balance starts at zero and excludes subscription quota.
+
+To sell one pack, return the hosted URL from an authenticated action.
+Reuse the same purchase UUID when retrying a request.
+
+```python
+from mountaineer_billing import Prepaid
+
+credits = Prepaid(config, db_connection, user, MeteredID.ITEM_GENERATION)
+url = await credits.checkout(
+    product_id=ProductID.CREDIT_PACK,
+    price_id=PriceID.DEFAULT,
+    operation_id=purchase_id,
+    success_url="https://example.com/billing?returned=1",
+    cancel_url="https://example.com/billing",
+)
+```
+
+The signed webhook and Waymark workers grant the units once payment is
+verified. Refresh `await credits.balance()` after Checkout. Changing the
+catalog later leaves the purchased units intact.
+
+To spend credits, check the balance and record the actual cost after work.
 
 ```python
 from mountaineer_billing import Prepaid, ResourceExhausted, UsageAlreadyRecorded
@@ -405,16 +426,14 @@ By default, an oversized debit raises `ResourceExhausted`. Set
 unit count to account for the difference.
 
 Use this API consistently for a prepaid meter. It counts only permanent
-grants, settled refills and usage with `is_perpetual=True`. Before moving an
-existing meter over, reconcile any historical one-time usage recorded as
-variable quota. Rebuilding a customer's Stripe projection preserves local
+grants, settled refills and usage with `is_perpetual=True`.
+Rebuilding a customer's Stripe projection preserves local
 grants that have neither a Stripe price ID nor a subscription ID.
 
 #### Optional card refills
 
-Refills are off by default. To support them, add two concrete tables,
-pass them to `BillingModels` as `AUTO_REFILL` and `REFILL_PAYMENT`, and apply
-your application's database migration.
+Refills are off by default. To support them, add two concrete tables and
+pass them to `BillingModels` as `AUTO_REFILL` and `REFILL_PAYMENT`.
 
 ```python
 class AutoRefill(billing_models.AutoRefill[MeteredID], TableBase): ...

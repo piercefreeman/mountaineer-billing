@@ -60,9 +60,13 @@ def get_user_allocation_metered(
         for product in config.BILLING_PRODUCTS
         if isinstance(product, LicensedProduct)
     }
-    perpetual: defaultdict[MeteredIDBase, Decimal] = defaultdict(Decimal)
+    perpetual: defaultdict[str, Decimal] = defaultdict(Decimal)
     variable: defaultdict[MeteredIDBase, Decimal] = defaultdict(Decimal)
     for resource in resources:
+        if resource.prepaid_units is not None:
+            for meter, units in resource.prepaid_units.items():
+                perpetual[meter] += units
+            continue
         product = products.get(resource.product_id)
         if product is None:
             continue

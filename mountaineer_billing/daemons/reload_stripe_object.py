@@ -14,8 +14,12 @@ from waymark import Depend, RetryPolicy, Workflow, action, workflow
 from mountaineer.dependencies import CoreDependencies
 
 from mountaineer_billing.config import BillingConfig
-from mountaineer_billing.dependencies.stripe import INTERNAL_USER_ID_KEY
+from mountaineer_billing.dependencies.stripe import (
+    INTERNAL_USER_ID_KEY,
+    PREPAID_TERMS_KEY,
+)
 from mountaineer_billing.enums import SyncStatus
+from mountaineer_billing.models import PrepaidTerms
 from mountaineer_billing.stripe.types import (
     VERSION_DISCRIMINATOR_FIELD,
     StripeChargeAdapter,
@@ -130,10 +134,11 @@ def stripe_object_to_dict(stripe_object: Any) -> dict[str, Any]:
 
 
 def nested_id(value: object) -> str | None:
-    if isinstance(value, str):
-        return value
+    """Resolve raw Stripe IDs, generated root wrappers and expanded objects."""
     match value:
-        case {"id": str(raw_id)}:
+        case str():
+            return value
+        case {"id": str(raw_id)} | object(root=str(raw_id)) | object(id=str(raw_id)):
             return raw_id
     return None
 
@@ -633,6 +638,88 @@ def stripe_object_update_fields(
     )
 
 
+def validate_prepaid_checkout(
+    session: StripeCheckoutSessionPayload,
+    terms: PrepaidTerms,
+    *,
+    user_id: UUID | None,
+    stripe_customer_id: str | None,
+) -> PrepaidTerms | None:
+    """Return the original pack terms only when the session proves payment.
+
+    The webhook and bulk sync call this before writing a StripeObject. A
+    later rebuild calls it again with the local account about to receive
+    the credits. A valid Stripe signature alone cannot tell us whether the
+    worker selected the right user or the right pack.
+
+    1. Require a payment session. A completed card setup also produces a
+       Checkout event, but the customer has only authorized future charges.
+    2. Match the offer to both the caller's account and the session's
+       client reference and Stripe customer. On import, the user ID from
+       metadata can disagree with the client reference. On replay, the
+       local customer link may have changed since the original purchase.
+    3. Return None for an unpaid session. A delayed payment can complete
+       Checkout before funds arrive. Keep the offer so a later payment
+       event can be checked against the same terms.
+    4. Require a completed session with a PaymentIntent and no subscription.
+       Subscription payments are credited from invoices, so processing
+       them here could grant access twice. Match the total and currency
+       to the offer before inspecting the individual items.
+    5. Inspect the entire item list. Two cheaper items could add up to the
+       expected total. Require exactly one unit of the agreed Stripe price
+       and verify its unit price, subtotal, final amount and currency.
+
+    A mismatch raises ValueError before the caller replaces the stored
+    session or grants credits. Falling back to today's catalog could change
+    the number of units a customer bought.
+    """
+    if session is None or session.mode != "payment":
+        raise ValueError("Expected a prepaid payment session")
+    if not terms.matches_account(user_id, stripe_customer_id):
+        raise ValueError(f"Prepaid checkout account mismatch for {session.id}")
+    customer = nested_id(session.customer)
+    if not terms.matches_account(session.client_reference_id, customer):
+        raise ValueError(f"Prepaid checkout customer mismatch for {session.id}")
+
+    if session.payment_status != "paid":
+        return None
+    if (
+        session.status != "complete"
+        or not nested_id(session.payment_intent)
+        or session.subscription
+    ):
+        raise ValueError("Expected a completed one-time prepaid payment")
+    if not terms.matches_amount(session.amount_total, session.currency):
+        raise ValueError("Prepaid checkout payment mismatch")
+
+    items = session.line_items
+    if not items or items.has_more or len(items.data) != 1:
+        raise ValueError("Expected one prepaid pack")
+    item = items.data[0]
+    if item.quantity != 1 or not item.price or item.price.id != terms.stripe_price_id:
+        raise ValueError("Prepaid pack mismatch")
+    if not terms.matches_amount(item.price.unit_amount, item.price.currency):
+        raise ValueError("Prepaid pack price mismatch")
+    if item.amount_subtotal != item.amount_total or not terms.matches_amount(
+        item.amount_total, item.currency
+    ):
+        raise ValueError("Prepaid pack total mismatch")
+    return terms
+
+
+def needs_checkout_line_items(session: StripeCheckoutSessionPayload) -> bool:
+    """Decide whether to fetch all pages before verifying a one-time payment.
+
+    Webhooks can omit the items and bulk sync can include only the first
+    page. Even a single visible pack can hide more items when has_more is
+    true. An empty list on a paid session also needs a fresh lookup.
+    """
+    if not session or session.mode != "payment" or session.payment_status != "paid":
+        return False
+    items = session.line_items
+    return not items or not items.data or items.has_more
+
+
 async def upsert_stripe_object_snapshot(
     *,
     object_type: str,
@@ -644,6 +731,22 @@ async def upsert_stripe_object_snapshot(
     include_latest_event_created_at: bool = True,
     synced_at: datetime | None = None,
 ) -> PersistedStripeObjectResponse:
+    """Update the local Stripe mirror from a webhook or bulk import.
+
+    Checkout events may arrive more than once or out of order. For each
+    session, preserve the evidence used to rebuild the customer's balance.
+
+    1. Fetch missing items before taking the row lock. An incomplete list
+       cannot establish what the customer paid for.
+    2. Lock the existing session. Ignore an older unpaid completion after
+       a successful payment, or the next rebuild would erase the grant.
+    3. Compare the offer in Stripe metadata with the one saved at checkout.
+       Reject changed or missing terms on an existing prepaid purchase.
+       A fresh import can recover the offer from metadata if no row exists.
+    4. Validate the session before writing it. An unpaid session can be
+       stored while the customer waits. Only the projection worker grants
+       credits, so delivering the event again cannot append a second grant.
+    """
     now = synced_at or utcnow()
     payload_data = object_payload.model_dump(mode="json")
     stripe_id = payload_data.get("id")
@@ -656,19 +759,10 @@ async def upsert_stripe_object_snapshot(
             f"Stripe {object_type} payload contains an invalid api version"
         )
 
-    # Both webhook events and bulk sync can omit or truncate Checkout items.
+    session = None
     if object_type == "checkout.session":
         session = cast(StripeCheckoutSessionPayload, object_payload)
-        if (
-            session
-            and session.mode == "payment"
-            and session.payment_status == "paid"
-            and (
-                not session.line_items
-                or not session.line_items.data
-                or session.line_items.has_more
-            )
-        ):
+        if needs_checkout_line_items(session):
             items = await stripe.checkout.Session.list_line_items_async(
                 stripe_id,
                 limit=100,
@@ -686,6 +780,7 @@ async def upsert_stripe_object_snapshot(
             }
             if not payload_data["line_items"]["data"]:
                 raise ValueError(f"Paid checkout {stripe_id} has no line items")
+            session = StripeCheckoutSessionAdapter.validate_python(payload_data)
 
     # The configured model validates the JSON against the selected versioned field.
     payload_field = OBJECT_TYPE_TO_FIELD.get(object_type, "generic_payload")
@@ -710,23 +805,64 @@ async def upsert_stripe_object_snapshot(
         remote_deleted_at=now if payload_data.get("deleted") else None,
         updated_at=now,
     )
-    await db_connection.upsert(
-        [stripe_object],
-        conflict_fields=(
-            config.BILLING_MODELS.STRIPE_OBJECT.stripe_id,
-            config.BILLING_MODELS.STRIPE_OBJECT.livemode,
-        ),
-        update_fields=stripe_object_update_fields(
-            config,
-            include_latest_event_created_at=include_latest_event_created_at,
-        ),
-    )
-
-    return PersistedStripeObjectResponse(
+    result = PersistedStripeObjectResponse(
         stripe_object_id=stripe_id,
         object_type=object_type,
         stripe_customer_id=stripe_customer_id,
     )
+    table = config.BILLING_MODELS.STRIPE_OBJECT
+    async with db_connection.transaction(ensure=True):
+        if session is not None:
+            snapshots = await db_connection.exec(
+                select(table)
+                .where(table.stripe_id == stripe_id, table.livemode == session.livemode)
+                .for_update()
+            )
+            previous = snapshots[0] if snapshots else None
+            if (
+                previous
+                and previous.checkout_session
+                and session.payment_status != "paid"
+            ):
+                # A late completion event can predate async_payment_succeeded.
+                saved = StripeCheckoutSessionAdapter.validate_python(
+                    previous.checkout_session
+                )
+                if saved and saved.payment_status == "paid":
+                    return result
+
+            encoded = (session.metadata or {}).get(PREPAID_TERMS_KEY)
+            terms = (
+                PrepaidTerms.model_validate_json(encoded)
+                if encoded is not None
+                else None
+            )
+            if previous:
+                original = (
+                    PrepaidTerms.model_validate(previous.prepaid_terms)
+                    if previous.prepaid_terms is not None
+                    else None
+                )
+                if terms != original:
+                    raise ValueError("Prepaid checkout terms changed")
+            if terms is not None:
+                validate_prepaid_checkout(
+                    session,
+                    terms,
+                    user_id=stripe_object.internal_user_id,
+                    stripe_customer_id=stripe_customer_id,
+                )
+                stripe_object.prepaid_terms = terms
+
+        await db_connection.upsert(
+            [stripe_object],
+            conflict_fields=(table.stripe_id, table.livemode),
+            update_fields=stripe_object_update_fields(
+                config,
+                include_latest_event_created_at=include_latest_event_created_at,
+            ),
+        )
+    return result
 
 
 __all__ = [

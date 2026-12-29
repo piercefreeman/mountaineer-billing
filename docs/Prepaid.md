@@ -41,9 +41,8 @@ BILLING_PRODUCTS = [CREDIT_PACK]
 
 ## Prepare the database
 
-For manual purchases only, migrate the standard tables and skip the refill
-routes below. To offer auto-refill, add these two classes to
-`myapp/models.py` before generating your migration.
+Manual purchases use the standard billing tables. To offer auto-refill,
+add these two classes to `myapp/models.py`.
 
 ```python
 class AutoRefill(billing_models.AutoRefill[MeteredID], TableBase): ...
@@ -57,8 +56,7 @@ AUTO_REFILL=models.AutoRefill,
 REFILL_PAYMENT=models.RefillPayment,
 ```
 
-Apply the migration using your app's usual Iceaxe workflow. Adding these
-tables leaves refills **off** for every account.
+Auto-refill stays **off** until the user opts in.
 
 ## Connect Stripe in test mode
 
@@ -105,9 +103,10 @@ events for the prepaid flows.
 
 ## Run the billing workflows
 
-The webhook saves the signed event. Waymark workers fetch the Stripe object
-and update local billing tables. A paid pack becomes a permanent
-`ResourceAccess` row. **Never grant credits from a browser redirect.**
+The webhook saves the signed event. Waymark workers fetch any missing line
+items and verify the customer, account, payment, price, currency and quantity.
+A paid pack becomes a permanent `ResourceAccess` row. **Never grant credits
+from a browser redirect.**
 
 If you already run Waymark, import the two workflows in your worker module.
 Otherwise create `myapp/workflows.py`.
@@ -156,9 +155,7 @@ from iceaxe import DBConnection
 from iceaxe.mountaineer import DatabaseDependencies
 from mountaineer import CoreDependencies
 from mountaineer_auth import AuthDependencies
-from mountaineer_billing import (
-    BillingDependencies, CheckoutBuilder, Prepaid, ResourceExhausted, UsageAlreadyRecorded,
-)
+from mountaineer_billing import Prepaid, ResourceExhausted, UsageAlreadyRecorded
 
 from myapp.config import AppConfig
 from myapp.enums import CREDIT_PACK, MeteredID
@@ -201,18 +198,20 @@ worker finish. Buying a pack does not authorize future charges.
 
 ```python
 @router.post("/buy")
-async def buy(
-    purchase_id: UUID,
-    build_checkout: CheckoutBuilder = Depends(BillingDependencies.checkout_builder),
-):
-    url = await build_checkout(
+async def buy(account: Account, purchase_id: UUID):
+    url = await account.checkout(
+        product_id=CREDIT_PACK.id,
+        price_id=price.id,
         operation_id=purchase_id,
-        products=[(CREDIT_PACK.id, price.id)],
         success_url=RETURN_URL,
         cancel_url=RETURN_URL,
     )
     return RedirectResponse(url, status_code=303)
 ```
+
+`Prepaid.checkout()` accepts one paid pack for the account's meter. It saves
+the price and number of credits before returning the URL. Later catalog
+changes leave the purchase unchanged.
 
 ## Charge for work
 

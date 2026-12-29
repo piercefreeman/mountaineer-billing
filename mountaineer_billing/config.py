@@ -41,6 +41,10 @@ class BillingConfig(BaseSettings):
     BILLING_METERED: Mapping[MeteredIDBase, MeteredDefinition]
     BILLING_PRODUCTS: Sequence[ProductBase]
 
+    @property
+    def stripe_configured(self) -> bool:
+        return bool(self.STRIPE_API_KEY and self.STRIPE_WEBHOOK_SECRET)
+
     @model_validator(mode="after")
     def metered_ids_have_definitions(self) -> Self:
         all_metered_ids = {

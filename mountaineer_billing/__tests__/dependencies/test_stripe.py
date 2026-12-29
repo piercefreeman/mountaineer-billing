@@ -38,7 +38,7 @@ async def test_checkout_builder(
 
     with (
         patch("stripe.Customer.create_async") as mocked_customer,
-        patch("stripe.checkout.Session.create") as mocked_session,
+        patch("stripe.checkout.Session.create_async") as mocked_session,
     ):
         mocked_customer.return_value = stripe.Customer.construct_from(
             {
@@ -77,7 +77,7 @@ async def test_checkout_builder(
             metadata={INTERNAL_USER_ID_KEY: str(user.id)},
             api_key=config.STRIPE_API_KEY,
         )
-        mocked_session.assert_called_once()
+        mocked_session.assert_awaited_once()
         session_kwargs = mocked_session.call_args.kwargs
         assert session_kwargs["client_reference_id"] == str(user.id)
         assert session_kwargs["metadata"] == {INTERNAL_USER_ID_KEY: str(user.id)}
@@ -200,7 +200,7 @@ async def test_checkout_retries_share_a_purchase_key(
     # Let the SDK build the outgoing requests, including the idempotency header.
     http = Mock(spec=stripe.HTTPClient)
     http.name = "test"
-    http.request_with_retries.return_value = (
+    http.request_with_retries_async.return_value = (
         '{"object":"checkout.session","id":"cs_test","url":"https://example.com"}',
         200,
         {},
@@ -208,7 +208,7 @@ async def test_checkout_retries_share_a_purchase_key(
     with patch.object(stripe, "default_http_client", http):
         await asyncio.gather(checkout(purchase), checkout(purchase))
         await checkout(uuid4())
-    first, retry, separate = http.request_with_retries.call_args_list
+    first, retry, separate = http.request_with_retries_async.call_args_list
     assert first.args[3] == retry.args[3]
     assert parse_qs(first.args[3])["mode"] == [mode]
     key = first.args[2]["Idempotency-Key"]

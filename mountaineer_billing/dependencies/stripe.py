@@ -14,6 +14,7 @@ from mountaineer_billing import models
 from mountaineer_billing.config import BillingConfig
 from mountaineer_billing.enums import PriceBillingInterval, StripeStatus
 from mountaineer_billing.products import (
+    Price,
     PriceIDBase,
     ProductIDBase,
 )
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
 
 INTERNAL_USER_ID_KEY = "internal_user_id"
+PREPAID_TERMS_KEY = "mountaineer_prepaid"
 
 
 async def stripe_customer_id_for_user(
@@ -124,6 +126,64 @@ class CheckoutBuilder(Protocol):
     ) -> str: ...
 
 
+async def stripe_price_id_for_product(
+    db: DBConnection, config: BillingConfig, product_id: ProductIDBase, price: Price
+) -> str:
+    table = config.BILLING_MODELS.PRODUCT_PRICE
+    prices = await db.exec(
+        select(table).where(
+            table.product_id == product_id,
+            table.price_id == price.id,
+            table.frequency == price.frequency,
+        )
+    )
+    if len(prices) != 1:
+        raise ValueError(f"Expected one synced price for {product_id} and {price.id}")
+    return prices[0].stripe_price_id
+
+
+async def create_checkout_session(
+    config: BillingConfig,
+    user: models.UserBillingMixin,
+    stripe_customer_id: str,
+    *,
+    stripe_price_ids: Sequence[str],
+    mode: Literal["payment", "subscription"],
+    success_url: str,
+    cancel_url: str,
+    operation_id: UUID | None,
+    allow_promotion_codes: bool = False,
+    prepaid_terms: models.PrepaidTerms | None = None,
+) -> stripe.checkout.Session:
+    metadata = {INTERNAL_USER_ID_KEY: str(user.id)}
+    checkout_kwargs: SessionCreateParams = {
+        "customer": stripe_customer_id,
+        "client_reference_id": str(user.id),
+        "line_items": [
+            {"price": price_id, "quantity": 1} for price_id in stripe_price_ids
+        ],
+        "mode": mode,
+        "success_url": success_url,
+        "cancel_url": cancel_url,
+        "allow_promotion_codes": allow_promotion_codes,
+        "metadata": metadata,
+        "api_key": config.STRIPE_API_KEY,
+    }
+    if prepaid_terms is not None:
+        checkout_kwargs["metadata"] = {
+            **metadata,
+            PREPAID_TERMS_KEY: prepaid_terms.model_dump_json(),
+        }
+    if operation_id is not None:
+        checkout_kwargs["idempotency_key"] = f"checkout-{user.id}-{operation_id}"
+    if mode == "payment":
+        checkout_kwargs["payment_intent_data"] = {"metadata": metadata}
+    else:
+        checkout_kwargs["subscription_data"] = {"metadata": metadata}
+
+    return await stripe.checkout.Session.create_async(**checkout_kwargs)
+
+
 def checkout_builder(
     db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
     config: BillingConfig = Depends(
@@ -145,7 +205,6 @@ def checkout_builder(
         allow_promotion_codes: bool = False,
         operation_id: UUID | None = None,
     ) -> str:
-        product_price_model = config.BILLING_MODELS.PRODUCT_PRICE
         stripe_price_ids: list[str] = []
 
         ids_to_products = {
@@ -164,18 +223,11 @@ def checkout_builder(
 
             product, price = ids_to_products[(product_id, price_id)]
 
-            product_query = select(product_price_model).where(
-                product_price_model.product_id == product.id,
-                product_price_model.price_id == price.id,
-            )
-            product_prices = await db_connection.exec(product_query)
-            product_price = product_prices[0] if product_prices else None
-            if not product_price:
-                raise ValueError(
-                    f"Database {price} is not defined for product {product}, make sure the models are synced"
+            stripe_price_ids.append(
+                await stripe_price_id_for_product(
+                    db_connection, config, product.id, price
                 )
-
-            stripe_price_ids.append(product_price.stripe_price_id)
+            )
             billing_intervals.add(price.frequency)
 
         if PriceBillingInterval.ONETIME in billing_intervals:
@@ -186,40 +238,19 @@ def checkout_builder(
                     "Checkout sessions can only be started for one-time payments, or subscriptions."
                 )
 
-        # Create a new checkout for the given user
-        metadata = {
-            INTERNAL_USER_ID_KEY: str(user.id),
-        }
-        checkout_mode: Literal["payment", "subscription"] = (
-            "payment"
+        checkout_session = await create_checkout_session(
+            config,
+            user,
+            stripe_customer_id,
+            stripe_price_ids=stripe_price_ids,
+            mode="payment"
             if billing_intervals == {PriceBillingInterval.ONETIME}
-            else "subscription"
+            else "subscription",
+            success_url=success_url,
+            cancel_url=cancel_url,
+            allow_promotion_codes=allow_promotion_codes,
+            operation_id=operation_id,
         )
-        checkout_kwargs: SessionCreateParams = {
-            "customer": stripe_customer_id,
-            "client_reference_id": str(user.id),
-            "line_items": [
-                {
-                    "price": price_id,
-                    "quantity": 1,
-                }
-                for price_id in stripe_price_ids
-            ],
-            "mode": checkout_mode,
-            "success_url": success_url,
-            "cancel_url": cancel_url,
-            "allow_promotion_codes": allow_promotion_codes,
-            "metadata": metadata,
-            "api_key": config.STRIPE_API_KEY,
-        }
-        if operation_id is not None:
-            checkout_kwargs["idempotency_key"] = f"checkout-{user.id}-{operation_id}"
-        if checkout_mode == "payment":
-            checkout_kwargs["payment_intent_data"] = {"metadata": metadata}
-        else:
-            checkout_kwargs["subscription_data"] = {"metadata": metadata}
-
-        checkout_session = stripe.checkout.Session.create(**checkout_kwargs)
         if not checkout_session.url:
             raise ValueError("Missing Stripe Checkout URL")
         return checkout_session.url
