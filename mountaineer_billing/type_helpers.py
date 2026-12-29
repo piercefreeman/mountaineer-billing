@@ -23,12 +23,6 @@ ModelImportTarget = tuple[str, str]
 ModelRegistry = Mapping[str, ModelImportTarget]
 
 
-def _serialize_validated_model(value: Any) -> Any:
-    if isinstance(value, BaseModel):
-        return value.model_dump(mode="json")
-    return value
-
-
 class LazyAdapter(Generic[ValidatedModel]):
     def __init__(
         self,
@@ -100,7 +94,7 @@ class LazyAdapter(Generic[ValidatedModel]):
         if not isinstance(value, BaseModel):
             return value
 
-        serialized = _serialize_validated_model(value)
+        serialized = value.model_dump(mode="json")
         if isinstance(serialized, Mapping) and self._discriminator_field in serialized:
             return serialized
 

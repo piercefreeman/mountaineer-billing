@@ -74,6 +74,8 @@ def signature(body: bytes) -> dict[str, str]:
         b"\xff",
         b"{",
         b'{"object":"event"}',
+        b'{"object":"event","id":"evt_1","type":"customer.updated","data":{}}',
+        b'{"object":"event","id":"evt_1","type":"customer.updated","data":{"object":{"id":"cus_1"}}}',
         b'{"object":"event","id":"evt_1","type":"customer.updated","data":{"object":{"object":"customer"}}}',
     ],
 )

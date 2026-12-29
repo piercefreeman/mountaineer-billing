@@ -491,7 +491,13 @@ async def test_page_failure_preserves_previous_snapshot_until_retry(
         "data": [item, {**item, "id": item["id"] + "_2"}],
     }
     fetch = AsyncMock()
-    fetch.return_value = stripe.ListObject.construct_from(first, None)
+    fetch.side_effect = [
+        stripe.ListObject.construct_from(
+            {**first, "data": [], "has_more": False}, None
+        ),
+        stripe.ListObject.construct_from(first, None),
+        stripe.ListObject.construct_from(first, None),
+    ]
     monkeypatch.setattr(target, fetch)
     next_page = AsyncMock(
         side_effect=[
@@ -500,6 +506,8 @@ async def test_page_failure_preserves_previous_snapshot_until_retry(
         ]
     )
     monkeypatch.setattr(stripe.ListObject, "list_async", next_page)
+    with pytest.raises(ValueError, match="no line items"):
+        await save(db_connection, config, partial)
     with pytest.raises(stripe.APIConnectionError):
         await save(db_connection, config, partial)
     # An intervening replay of the previous event must not clear the retry marker.
@@ -566,3 +574,179 @@ async def test_trial_allowances_are_per_meter_and_end_on_activation(
     grants = await get_user_resources(config, db_connection, user)
     allocation = get_user_allocation_metered(config, grants)
     assert (allocation[METER].variable, allocation[other].variable) == (40, 20)
+
+
+@pytest.mark.parametrize(
+    "change, error",
+    [
+        ({"id": "sub_other"}, "different object"),
+        ({"livemode": True}, "different object"),
+        ({"customer": "cus_other"}, "customer changed"),
+    ],
+)
+async def test_reconciliation_cannot_transfer_a_subscription(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict,
+    error: str,
+) -> None:
+    active = subscription()
+    await save(db_connection, config, active)
+    await rebuild(db_connection, config)
+    remote = stripe.Subscription.construct_from(
+        {**active.model_dump(mode="json"), **change}, None
+    )
+    monkeypatch.setattr(
+        stripe.Subscription, "retrieve_async", AsyncMock(return_value=remote)
+    )
+    with pytest.raises(ValueError, match=error):
+        await save(db_connection, config, subscription("canceled"))
+    [snapshot] = await db_connection.exec(select(models.StripeObject))
+    assert snapshot.stripe_customer_id == CUSTOMER
+    assert snapshot.sync_status == SyncStatus.PENDING
+    [plan] = await db_connection.exec(select(models.Subscription))
+    assert plan.stripe_status == StripeStatus.ACTIVE
+
+
+async def test_missing_or_reassigned_user_cannot_receive_a_projection(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+    user: models.User,
+) -> None:
+    from uuid import uuid4
+
+    await save(db_connection, config, checkout())
+    await rebuild(db_connection, config)
+    unknown = MaterializeSubscriptionsRequest(stripe_customer_id="cus_unknown")
+    with pytest.raises(ValueError, match="Could not find local user"):
+        await load_materialization_context(unknown, config, db_connection)
+    for user_id, error in [(uuid4(), "was not found"), (user.id, "does not match")]:
+        state = MaterializedSubscriptionState(
+            stripe_customer_id="cus_unknown", user_id=user_id
+        )
+        with pytest.raises(ValueError, match=error):
+            await persist_materialized_subscription_state(state, config, db_connection)
+    [grant] = await db_connection.exec(select(models.ResourceAccess))
+    assert grant.user_id == user.id and grant.stripe_price_id == "price_pack"
+
+
+@pytest.mark.parametrize(
+    "family, field",
+    [
+        ("invoice", "lines"),
+        ("checkout_session", "line_items"),
+        ("subscription", "items"),
+    ],
+)
+async def test_incomplete_pages_cannot_produce_a_partial_projection(
+    db_connection: DBConnection,
+    config: models.AppConfig,
+    family: str,
+    field: str,
+) -> None:
+    payload = {
+        "invoice": invoice,
+        "checkout_session": checkout,
+        "subscription": subscription,
+    }[family]()
+    raw = payload.model_dump(mode="json")
+    raw[field]["has_more"] = True
+    await db_connection.insert(
+        [
+            models.StripeObject(
+                stripe_id=raw["id"],
+                stripe_customer_id=CUSTOMER,
+                object_type=raw["object"],
+                sync_status=SyncStatus.CLEAN,
+                livemode=False,
+                **{family: raw},
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="Incomplete"):
+        await rebuild(db_connection, config)
+    assert await db_connection.exec(select(models.Payment)) == []
+    assert await db_connection.exec(select(models.ResourceAccess)) == []
+
+
+async def test_subscription_checkout_links_plan_without_double_fulfillment(
+    db_connection: DBConnection,
+    config: models.AppConfig,
+) -> None:
+    session = Session.model_validate(
+        {
+            **checkout().model_dump(mode="json"),
+            "mode": "subscription",
+            "subscription": "sub_test",
+        }
+    )
+    await save(db_connection, config, session)
+    await save(db_connection, config, subscription())
+    await rebuild(db_connection, config)
+    [plan] = await db_connection.exec(select(models.Subscription))
+    assert plan.stripe_checkout_session_id == session.id
+    [grant] = await db_connection.exec(select(models.ResourceAccess))
+    assert not grant.is_perpetual and grant.stripe_price_id == "price_plan"
+    assert await db_connection.exec(select(models.Payment)) == []
+
+
+@pytest.mark.parametrize("missing_price", [True, False])
+async def test_unmapped_checkout_cannot_replace_previous_grants(
+    db_connection: DBConnection, config: models.AppConfig, missing_price: bool
+) -> None:
+    await save(db_connection, config, subscription())
+    await rebuild(db_connection, config)
+    raw = checkout().model_dump(mode="json")
+    item = raw["line_items"]["data"][0]
+    if missing_price:
+        item["price"] = None
+    else:
+        item["price"]["id"] = "price_unknown"
+    await save(db_connection, config, Session.model_validate(raw))
+    with pytest.raises(
+        ValueError, match="has no price" if missing_price else "Local plan not found"
+    ):
+        await rebuild(db_connection, config)
+    [grant] = await db_connection.exec(select(models.ResourceAccess))
+    assert grant.stripe_price_id == "price_plan"
+    assert await db_connection.exec(select(models.Payment)) == []
+
+
+async def test_zero_quantity_and_unpriced_invoice_line_grant_no_units(
+    db_connection: DBConnection, config: models.AppConfig
+) -> None:
+    raw = checkout(discount=1999).model_dump(mode="json")
+    raw["line_items"]["data"][0]["quantity"] = 0
+    await save(db_connection, config, Session.model_validate(raw))
+    raw = invoice().model_dump(mode="json")
+    raw["lines"]["data"][0]["pricing"] = None
+    await save(db_connection, config, InvoiceModel.model_validate(raw))
+    await rebuild(db_connection, config)
+    assert await db_connection.exec(select(models.ResourceAccess)) == []
+    [payment] = await db_connection.exec(select(models.Payment))
+    assert payment.paid_amount == 0
+
+
+async def test_empty_checkout_does_not_replace_a_paid_snapshot(
+    db_connection: DBConnection,
+    config: models.AppConfig,
+) -> None:
+    from unittest.mock import patch
+
+    from mountaineer_billing.stripe.types import StripeCheckoutSessionAdapter
+
+    session = checkout()
+    await save(db_connection, config, session, EARLIER)
+    with (
+        patch.object(
+            StripeCheckoutSessionAdapter, "validate_python", return_value=None
+        ),
+        pytest.raises(ValueError, match="Missing checkout session"),
+    ):
+        await save(db_connection, config, session)
+    [saved] = await db_connection.exec(select(models.StripeObject))
+    assert saved.latest_event_created_at == EARLIER
+    await rebuild(db_connection, config)
+    [payment] = await db_connection.exec(select(models.Payment))
+    assert payment.paid_amount == session.amount_total

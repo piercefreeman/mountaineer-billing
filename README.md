@@ -655,7 +655,11 @@ CVC: Any 3 digits
 
 ## Development
 
-If you're looking to improve `mountaineer-billing`, clone it locally and explore the Makefile.
+Run `make test` with Docker running. It starts a dedicated Postgres database,
+runs pytest, reports uncovered lines, and removes the test database. CI uses
+the same command and requires 100% line coverage of `mountaineer_billing`
+on each supported Python version. The report excludes tests and generated
+Stripe schemas. It includes the Stripe adapters and CLI.
 
 ### Stripe schema generation
 

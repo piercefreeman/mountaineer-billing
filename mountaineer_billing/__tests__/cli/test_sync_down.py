@@ -506,3 +506,143 @@ async def test_sync_down_selects_only_one_active_matching_offer(
         assert await offer == "price_current"
     mappings = await db_connection.exec(select(models.ProductPrice))
     assert {p.stripe_price_id for p in mappings} == {p.id for p in prices}
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {INTERNAL_FREQUENCY_KEY: "quarter"},
+        {INTERNAL_PRODUCT_ID_KEY: "unknown"},
+    ],
+)
+def test_incomplete_or_unknown_price_metadata_is_not_mapped(
+    config: models.AppConfig,
+    metadata: dict[str, str],
+) -> None:
+    from mountaineer_billing.cli.sync_up import price_mapping_from_stripe_price
+    from mountaineer_billing.stripe.types import StripePriceAdapter
+
+    raw = build_price().to_dict()
+    raw["metadata"] = {**raw["metadata"], **metadata} if metadata else {}
+    price = StripePriceAdapter.validate_python(raw, api_version=stripe.api_version)
+    assert price_mapping_from_stripe_price(config, price) is None
+
+
+@pytest.mark.asyncio
+async def test_single_price_sync_preserves_the_original_offer(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+) -> None:
+    from mountaineer_billing.cli.sync_up import upsert_price_mapping_from_stripe_price
+    from mountaineer_billing.stripe.types import StripePriceAdapter, StripePricePayload
+
+    async def store(price: StripePricePayload) -> bool:
+        return await upsert_price_mapping_from_stripe_price(
+            config=config,
+            db_connection=db_connection,
+            remote_price=price,
+        )
+
+    assert not await store(None)
+    raw = build_price().to_dict()
+    raw.update(type="one_time", recurring=None, unit_amount=1999)
+    raw["metadata"].update(
+        internal_product_id="ONEOFF_50_ITEMS", internal_frequency="ONETIME"
+    )
+    pack = StripePriceAdapter.validate_python(raw, api_version=stripe.api_version)
+    assert await store(pack)
+    assert not await store(pack)
+    gold = StripePriceAdapter.validate_python(
+        build_price().to_dict(), api_version=stripe.api_version
+    )
+    with pytest.raises(ValueError, match="already assigned"):
+        await store(gold)
+    [saved] = await db_connection.exec(select(models.ProductPrice))
+    assert saved.is_current and saved.product_id == models.ProductID.ONEOFF_50_ITEMS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive", [False, True])
+async def test_sync_continues_past_missing_ids_and_failed_workflows(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+    interactive: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mountaineer_billing.cli import sync_down
+
+    customers = next(
+        e for e in sync_down.SYNC_DOWN_ENDPOINTS if e.object_type == "customer"
+    )
+    monkeypatch.setattr(sync_down, "SYNC_DOWN_ENDPOINTS", (customers,))
+    batch = FakeListResponse(
+        [{}, build_customer(customer_id="cus_a"), build_customer(customer_id="cus_b")]
+    )
+    output = StringIO()
+    console = Console(
+        file=output,
+        force_interactive=interactive,
+        force_terminal=interactive,
+        color_system=None,
+        width=120,
+    )
+    with (
+        patch("stripe.Customer.list", return_value=batch),
+        patch.object(
+            sync_down.MaterializeSubscriptions,
+            "run",
+            side_effect=[RuntimeError("offline"), None],
+        ) as submit,
+        RichSyncDownReporter(console=console) as reporter,
+    ):
+        result = await StripeSyncDown(config).sync_objects(
+            db_connection, reporter=reporter if interactive else None
+        )
+    assert result.synced_counts == {"customer": 2}
+    assert result.customers_enqueued == 1
+    assert [call.kwargs["stripe_customer_id"] for call in submit.await_args_list] == [
+        "cus_a",
+        "cus_b",
+    ]
+    if interactive:
+        assert "2 skipped" in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "seconds, expected", [(0.2, "<1s"), (59.6, "1m00s"), (3661, "1h01m01s")]
+)
+def test_format_duration(seconds: float, expected: str) -> None:
+    from mountaineer_billing.cli.sync_down import format_duration
+
+    assert format_duration(seconds) == expected
+
+
+@pytest.mark.asyncio
+async def test_sync_down_rejects_empty_typed_payload_before_writing(
+    config: models.AppConfig, db_connection: DBConnection
+) -> None:
+    from mountaineer_billing.stripe.types import StripeChargeAdapter
+
+    with (
+        patch("stripe.Charge.list", return_value=FakeListResponse([{"id": "ch_1"}])),
+        patch.object(StripeChargeAdapter, "validate_python", return_value=None),
+        pytest.raises(ValueError, match="Empty Stripe payload for ch_1"),
+    ):
+        await StripeSyncDown(config).sync_objects(db_connection)
+    assert await db_connection.exec(select(models.StripeObject)) == []
+
+
+def test_no_throughput_report_before_first_object(config: models.AppConfig) -> None:
+    from mountaineer_billing.cli.sync_down import EndpointSyncProgress
+
+    output = StringIO()
+    sync = StripeSyncDown(config)
+    sync.progress_log_interval_seconds = 0
+    with RichSyncDownReporter(console=Console(file=output)) as reporter:
+        sync._maybe_log_endpoint_progress(
+            progress=EndpointSyncProgress("price", started_at=0),
+            synced_count=0,
+            reporter=reporter,
+        )
+    assert output.getvalue() == ""

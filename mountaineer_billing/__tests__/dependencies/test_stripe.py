@@ -230,3 +230,79 @@ async def test_empty_checkout_is_rejected_before_creating_a_session(
                 products=[], success_url="https://ok", cancel_url="https://cancel"
             )
         create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_customer_session_and_portal_use_linked_account(
+    config: models.AppConfig, user: models.User, db_connection: DBConnection
+) -> None:
+    with (
+        patch("stripe.billing_portal.Session.create") as portal,
+        patch("stripe.CustomerSession.create") as session,
+    ):
+        with pytest.raises(ValueError, match="No stripe_customer_id"):
+            await BillingDependencies.edit_checkout_link(config, user)
+        portal.assert_not_called()
+
+        user.stripe_customer_id = "cus_existing"
+        customer = await BillingDependencies.stripe_customer_id_for_user(
+            user, config, db_connection
+        )
+        authorize = BillingDependencies.customer_session_authorization(
+            ["pricing_table"]
+        )
+        session.return_value.client_secret = "session_secret"
+        assert authorize(customer, config) == "session_secret"
+        session.assert_called_once_with(
+            customer="cus_existing",
+            components={"pricing_table": {"enabled": True}},
+            api_key=config.STRIPE_API_KEY,
+        )
+        portal.return_value.url = "https://example.com/portal"
+        assert (
+            await BillingDependencies.edit_checkout_link(config, user)
+            == portal.return_value.url
+        )
+        portal.assert_called_once_with(
+            customer="cus_existing", api_key=config.STRIPE_API_KEY
+        )
+
+
+@pytest.mark.asyncio
+async def test_checkout_cannot_mix_one_time_and_subscription_prices(
+    config: models.AppConfig, user: models.User, db_connection: DBConnection
+) -> None:
+    products = [(product.id, product.prices[0]) for product in models.BILLING_PRODUCTS]
+    await db_connection.insert(
+        [
+            config.BILLING_MODELS.PRODUCT_PRICE(
+                product_id=product,
+                price_id=price.id,
+                frequency=price.frequency,
+                stripe_price_id=f"price_{product}",
+            )
+            for product, price in products
+        ]
+    )
+    build = BillingDependencies.checkout_builder(db_connection, config, "cus_1", user)
+    with patch("stripe.checkout.Session.create_async") as create:
+        with pytest.raises(ValueError, match="one-time payments"):
+            await build(
+                products=[(product, price.id) for product, price in products],
+                success_url="https://ok",
+                cancel_url="https://cancel",
+            )
+        create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auth_only_user_cannot_create_customer(
+    config: models.AppConfig, db_connection: DBConnection
+) -> None:
+    from mountaineer_auth import UserAuthMixin
+
+    user = UserAuthMixin(email="auth@example.com", hashed_password="test")
+    with pytest.raises(ValueError, match="UserBillingMixin"):
+        await BillingDependencies.stripe_customer_id_for_user(
+            user, config, db_connection
+        )

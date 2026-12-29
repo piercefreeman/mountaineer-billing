@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from uuid import uuid4
+from inspect import unwrap
+from uuid import UUID, uuid4
 
 import pytest
 from iceaxe import DBConnection, select
@@ -16,6 +17,7 @@ from mountaineer_billing.__tests__.daemons.payloads import (
     build_one_time_price,
     build_unpaid_session,
 )
+from mountaineer_billing.daemons import reload_stripe_object as reload
 from mountaineer_billing.daemons.reload_stripe_object import (
     ReloadStripeObject,
     ReloadStripeObjectResponse,
@@ -273,6 +275,11 @@ async def test_reload_stripe_object_workflow_happy_path(
     response = await workflow.run(event_id=event_id)
 
     assert response == expected_response
+    # Replay through the Python definition as well as Waymark’s compiled workflow.
+    assert (
+        await unwrap(ReloadStripeObject.run)(workflow, event_id=event_id)
+        == expected_response
+    )
     saved_objects = await db_connection.exec(
         select(models.StripeObject).where(
             models.StripeObject.stripe_id == expected_response.stripe_object_id
@@ -332,7 +339,9 @@ async def test_reload_stripe_object_workflow_ignores_unsupported_payload(
         ]
     )
 
-    response = await ReloadStripeObject().run(event_id=event_id)
+    workflow = ReloadStripeObject()
+    response = await workflow.run(event_id=event_id)
+    assert await unwrap(ReloadStripeObject.run)(workflow, event_id=event_id) == response
 
     assert response == ReloadStripeObjectResponse(
         event_id=event_id,
@@ -381,7 +390,9 @@ async def test_reload_stripe_object_workflow_ignores_upcoming_invoice_preview(
         ]
     )
 
-    response = await ReloadStripeObject().run(event_id=event_id)
+    workflow = ReloadStripeObject()
+    response = await workflow.run(event_id=event_id)
+    assert await unwrap(ReloadStripeObject.run)(workflow, event_id=event_id) == response
 
     assert response == ReloadStripeObjectResponse(
         event_id=event_id,
@@ -485,3 +496,131 @@ async def test_paid_checkout_fetches_missing_or_partial_items(
         )
         payments = await db_connection.exec(select(models.Payment))
         assert sum(payment.paid_amount for payment in payments) == 3998
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, None),
+        (0.5, datetime(1970, 1, 1, microsecond=500000, tzinfo=UTC)),
+        (datetime(2026, 1, 1), datetime(2026, 1, 1, tzinfo=UTC)),
+        (
+            datetime.fromisoformat("2025-12-31T23:00-01:00"),
+            datetime(2026, 1, 1, tzinfo=UTC),
+        ),
+        ("2026-01-01", datetime(2026, 1, 1, tzinfo=UTC)),
+        ("2026-01-01T02:00+02:00", datetime(2026, 1, 1, tzinfo=UTC)),
+        ("invalid", None),
+        ({}, None),
+    ],
+)
+def test_stripe_timestamps_are_utc(value: object, expected: datetime | None) -> None:
+    result = reload.to_datetime(value)
+    assert result == expected
+    assert result is None or result.tzinfo is UTC
+
+
+USER_ID = uuid4()
+
+
+@pytest.mark.parametrize(
+    "payload, expected",
+    [
+        ({"metadata": {"internal_user_id": "invalid"}}, None),
+        ({"object": "checkout.session", "client_reference_id": "invalid"}, None),
+        ({"object": "checkout.session", "client_reference_id": str(USER_ID)}, USER_ID),
+        ({"customer": {"metadata": {"internal_user_id": str(USER_ID)}}}, USER_ID),
+        ({"customer": "cus_1"}, None),
+    ],
+)
+def test_extract_internal_user_id(payload: dict, expected: UUID | None) -> None:
+    assert reload.extract_internal_user_id(payload) == expected
+
+
+@pytest.mark.asyncio
+async def test_missing_event_cannot_be_replayed(db_connection: DBConnection) -> None:
+    request = reload.ReloadStripeObjectRequest(event_id=uuid4())
+    with pytest.raises(ValueError, match=f"{request.event_id} was not found"):
+        await reload.load_saved_stripe_event(request)
+    assert await db_connection.exec(select(models.StripeObject)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action",
+    [
+        reload.reload_charge,
+        reload.reload_checkout_session,
+        reload.reload_customer,
+        reload.reload_invoice,
+        reload.reload_payment_intent,
+        reload.reload_price,
+        reload.reload_product,
+        reload.reload_subscription,
+    ],
+)
+async def test_reload_requires_its_own_payload(
+    action: Callable[..., Awaitable[ReloadStripeObjectResponse]],
+    db_connection: DBConnection,
+) -> None:
+    event = build_event_model(
+        event_id="evt_1",
+        event_type="payment_method.attached",
+        object_model={"object": "payment_method", "id": "pm_test"},
+    )
+    request = reload.LoadSavedStripeEventResponse(
+        event_id=uuid4(),
+        stripe_event_id=event.id,
+        livemode=False,
+        payload=reload.ReloadStripeObjectPayload(event=event),
+    )
+    with pytest.raises(ValueError, match="payload is required"):
+        await action(request)
+    assert await db_connection.exec(select(models.StripeObject)) == []
+
+
+@pytest.mark.parametrize(
+    "raw, error",
+    [
+        ({"object": "customer"}, "missing an id"),
+        (
+            {"object": "customer", "id": "cus_1", "mountaineer_billing_api_version": 1},
+            "invalid api version",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_invalid_snapshot_identity_never_claims_a_row(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+    raw: dict,
+    error: str,
+) -> None:
+    from pydantic import RootModel
+
+    with pytest.raises(ValueError, match=error):
+        await reload.upsert_stripe_object_snapshot(
+            object_type="customer",
+            object_payload=RootModel(raw),
+            livemode=False,
+            latest_event_created_at=None,
+            config=config,
+            db_connection=db_connection,
+        )
+    assert await db_connection.exec(select(models.StripeObject)) == []
+
+
+def test_legacy_stripe_serialization_and_unsupported_objects() -> None:
+    from mountaineer_billing.cli.sync_up import RemoteProduct
+
+    class LegacyProduct:
+        def to_dict_recursive(self) -> dict[str, str]:
+            return {"id": "prod_1", "name": "Gold"}
+
+    product = LegacyProduct()
+    assert reload.stripe_object_to_dict(product) == {"id": "prod_1", "name": "Gold"}
+    assert RemoteProduct.model_validate(product).id == "prod_1"
+    with pytest.raises(ValueError, match="Cannot serialize stripe object"):
+        reload.stripe_object_to_dict("prod_1")
+    with pytest.raises(ValueError, match="valid dictionary"):
+        RemoteProduct.model_validate("prod_1")

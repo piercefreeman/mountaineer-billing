@@ -69,7 +69,8 @@ test:
 	echo "=== Starting test database ==="; \
 	docker compose -f $(TEST_COMPOSE_FILE) up -d --wait; \
 	echo "=== Running tests ==="; \
-	uv run pytest -vvv $(PKG_DIR)
+	uv run coverage run -m pytest -vvv; \
+	uv run coverage report
 	@echo "=== Tests completed successfully ==="
 
 test-db-up:
@@ -91,6 +92,6 @@ help:
 	@echo "  lint-ruff       - Run Ruff only (with fixes)"
 	@echo "  lint-ty         - Run ty type checker only"
 	@echo " "
-	@echo "  test            - Start the test database, run tests, then tear it down"
+	@echo "  test            - Run tests with Postgres and require 100% line coverage"
 	@echo "  test-db-up      - Start the Postgres test database"
 	@echo "  test-db-down    - Stop and remove the Postgres test database"

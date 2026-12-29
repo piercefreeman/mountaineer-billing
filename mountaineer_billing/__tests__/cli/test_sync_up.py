@@ -448,3 +448,157 @@ async def test_sync_diff_model() -> None:
     )
     diff.products_to_create.append(product)
     assert len(diff.products_to_create) == 1
+
+
+@pytest.mark.parametrize(
+    "frequency, interval",
+    [
+        (models.PriceBillingInterval.DAY, "day"),
+        (models.PriceBillingInterval.WEEK, "week"),
+        (models.PriceBillingInterval.MONTH, "month"),
+        (models.PriceBillingInterval.YEAR, "year"),
+    ],
+)
+def test_stripe_recurring_interval(
+    frequency: models.PriceBillingInterval, interval: str
+) -> None:
+    from mountaineer_billing.cli.sync_up import get_recurring_interval
+
+    assert get_recurring_interval(frequency) == interval
+
+
+def test_price_creation_requires_remote_product_and_known_billing_interval(
+    config: models.AppConfig,
+) -> None:
+    from mountaineer_billing.cli.sync_up import get_recurring_interval
+
+    sync = BillingSync(config)
+    product = config.BILLING_PRODUCTS[0]
+    price = product.prices[0]
+    with pytest.raises(ValueError, match="Unknown recurring"):
+        get_recurring_interval(models.PriceBillingInterval.ONETIME)
+    with pytest.raises(ValueError, match="does not have an ID"):
+        sync.build_new_remote_price(product, price, RemoteProduct(name="Gold"))
+    with pytest.raises(ValueError, match="Unknown billing interval"):
+        sync.build_new_remote_price(
+            product,
+            price.model_copy(update={"frequency": "quarter"}),
+            RemoteProduct(name="Gold", id="prod_gold"),
+        )
+
+
+def test_remote_product_and_price_are_distinct() -> None:
+    product = RemoteProduct(id="prod", name="Gold")
+    price = RemotePrice(product="prod", currency="usd", unit_amount=1)
+    assert product != price and price != product
+
+
+@pytest.mark.asyncio
+async def test_sync_updates_product_and_reuses_matching_price(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+) -> None:
+    from mountaineer_billing.__tests__.cli.test_sync_down import build_price
+
+    gold, pack = config.BILLING_PRODUCTS
+    with (
+        patch("stripe.Product.list") as products,
+        patch("stripe.Price.list") as prices,
+        patch("stripe.Product.modify") as modify,
+        patch("stripe.Price.create") as create,
+        patch("builtins.input", return_value="yes") as confirm,
+    ):
+        products.return_value.auto_paging_iter.return_value = [
+            {"id": "prod_unmanaged", "name": "Other"},
+            {
+                "id": "prod_test",
+                "name": "Old Gold",
+                "metadata": {"internal_id": gold.id},
+            },
+            {
+                "id": "prod_pack",
+                "name": pack.name,
+                "metadata": {"internal_id": pack.id},
+            },
+        ]
+        prices.return_value.auto_paging_iter.return_value = [build_price()]
+        create.return_value = {
+            "id": "price_pack",
+            "product": "prod_pack",
+            "unit_amount": 1999,
+            "currency": "usd",
+        }
+        await BillingSync(config).sync_products(config.BILLING_PRODUCTS, db_connection)
+    confirm.assert_called_once()
+    modify.assert_called_once_with(
+        "prod_test",
+        name=gold.name,
+        metadata={"internal_id": gold.id},
+        marketing_features=[],
+        api_key=config.STRIPE_API_KEY,
+    )
+    create.assert_called_once()
+    assert create.call_args.kwargs["product"] == "prod_pack"
+    rows = await db_connection.exec(select(models.ProductPrice))
+    assert {row.product_id: row.stripe_price_id for row in rows} == {
+        gold.id: "price_test",
+        pack.id: "price_pack",
+    }
+
+
+@pytest.mark.asyncio
+async def test_empty_catalog_needs_no_confirmation(
+    config: models.AppConfig, db_connection: DBConnection
+) -> None:
+    with (
+        patch("stripe.Product.list"),
+        patch("stripe.Price.list"),
+        patch("builtins.input") as confirm,
+    ):
+        assert await BillingSync(config).sync_products([], db_connection) == SyncDiff()
+    confirm.assert_not_called()
+    assert await db_connection.exec(select(models.ProductPrice)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid, error",
+    [
+        ("listed", "has no ID"),
+        ("update", "does not have an ID"),
+        ("created", "No remote product ID"),
+        ("price", "Remote price does not have an ID"),
+    ],
+)
+async def test_incomplete_remote_catalog_cannot_create_local_mapping(
+    config: models.AppConfig, db_connection: DBConnection, invalid: str, error: str
+) -> None:
+    gold = config.BILLING_PRODUCTS[0]
+    if invalid == "update":
+        gold = gold.model_copy(update={"prices": []})
+    remote = {"name": "Old", "metadata": {"internal_id": gold.id}}
+    with (
+        patch("stripe.Product.list") as products,
+        patch("stripe.Price.list"),
+        patch("stripe.Product.create") as create,
+        patch("stripe.Product.modify") as modify,
+        patch("stripe.Price.create") as price,
+        patch("builtins.input", return_value="y"),
+    ):
+        if invalid in ("listed", "update"):
+            products.return_value.auto_paging_iter.return_value = [
+                {**remote, "id": None if invalid == "listed" else ""}
+            ]
+        create.return_value = {
+            **remote,
+            "id": None if invalid == "created" else "prod_gold",
+        }
+        price.return_value = {
+            "product": "prod_gold",
+            "unit_amount": 2999,
+            "currency": "usd",
+        }
+        with pytest.raises(ValueError, match=error):
+            await BillingSync(config).sync_products([gold], db_connection)
+    modify.assert_not_called()
+    assert await db_connection.exec(select(models.ProductPrice)) == []

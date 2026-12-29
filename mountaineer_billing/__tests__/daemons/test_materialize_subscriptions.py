@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
+from inspect import unwrap
 from uuid import uuid4
 
 import pytest
@@ -308,8 +309,9 @@ async def test_materialize_subscriptions_workflow_happy_path(
 
     workflow = MaterializeSubscriptions()
     # A redelivered event must replace the projection without duplicating grants.
-    for _ in range(2):
-        response = await workflow.run(
+    for run in (MaterializeSubscriptions.run, unwrap(MaterializeSubscriptions.run)):
+        response = await run(
+            workflow,
             stripe_customer_id=stripe_customer_id,
             internal_user_id=user.id,
         )
@@ -348,3 +350,46 @@ async def test_materialize_subscriptions_workflow_happy_path(
 
     assert len(refreshed_users) == 1
     assert refreshed_users[0].stripe_customer_id == stripe_customer_id
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [(None, None), ("future_status", None), ("trialing", StripeStatus.TRIALING)],
+)
+def test_safe_stripe_status(status: object, expected: StripeStatus | None) -> None:
+    from mountaineer_billing.daemons.materialize_subscriptions import safe_stripe_status
+
+    assert safe_stripe_status(status) == expected
+
+
+@pytest.mark.parametrize("paid", [True, False])
+def test_legacy_invoice_uses_paid_flag(paid: bool) -> None:
+    from mountaineer_billing.daemons.materialize_subscriptions import invoice_is_paid
+    from mountaineer_billing.stripe.v2025_02_24_acacia.models import (
+        InvoiceModel as AcaciaInvoice,
+    )
+
+    assert invoice_is_paid(AcaciaInvoice.model_construct(paid=paid)) is paid
+
+
+@pytest.mark.asyncio
+async def test_absent_payloads_have_no_billing_effect() -> None:
+    from mountaineer_billing.daemons.materialize_subscriptions import (
+        invoice_is_paid,
+        subscription_period_end,
+        subscription_period_start,
+    )
+
+    context = LoadMaterializationContextResponse(
+        stripe_customer_id="cus_empty",
+        user_id=uuid4(),
+        checkout_sessions=[None],
+        subscriptions=[None],
+        invoices=[None],
+    )
+    assert not invoice_is_paid(None)
+    assert subscription_period_start(None) is subscription_period_end(None) is None
+    assert context.validated_prepaid_terms(None) is None
+    state = await build_materialized_subscription_state(context)
+    assert not state.payments and not state.resource_access
+    assert not state.subscriptions and not state.checkout_sessions

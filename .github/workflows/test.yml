@@ -33,7 +33,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: make test
+      - name: Run tests and enforce billing coverage
+        run: make test
 
   full-build:
     needs: [lint, test]

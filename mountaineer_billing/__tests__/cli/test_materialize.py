@@ -162,6 +162,8 @@ async def test_materialize_live_progress_estimates_submission_time(
     async def enqueue(**kwargs: object) -> None:
         nonlocal now
         now += 3
+        if now == 6:
+            raise RuntimeError("queue unavailable")
 
     with (
         patch("mountaineer_billing.cli.materialize.monotonic", side_effect=lambda: now),
@@ -177,8 +179,8 @@ async def test_materialize_live_progress_estimates_submission_time(
     assert [str(update.args[0]) for update in updates] == [
         "Queueing workflows  0/3",
         "Queueing workflows  1/3 · ~6s left",
-        "Queueing workflows  2/3 · ~3s left",
-        "Queueing workflows  3/3",
+        "Queueing workflows  2/3 · ~3s left · 1 failed",
+        "Queueing workflows  3/3 · 1 failed",
     ]
 
 

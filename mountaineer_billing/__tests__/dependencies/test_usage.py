@@ -236,3 +236,48 @@ def test_closest_billing_start(
     with freeze_time(simulated_today):
         result = closest_billing_start(original_payment_date)
         assert result == expected_result
+
+
+def test_unknown_rollup_cannot_silently_drop_usage(config: models.AppConfig) -> None:
+    meter = models.MeteredID.ITEM_GENERATION
+    definition = config.BILLING_METERED[meter].model_copy(
+        update={"usage_rollup": "UNKNOWN"}
+    )
+    config = config.model_copy(update={"BILLING_METERED": {meter: definition}})
+    with pytest.raises(ValueError, match="Unknown rollup"):
+        BillingDependencies.get_user_metered_usage(config, {meter: 5}, {meter: 15})
+
+
+@pytest.mark.asyncio
+async def test_only_known_meters_in_the_grant_window_count_towards_cycle(
+    config: models.AppConfig, user: models.User, db_connection: DBConnection
+) -> None:
+    meter = models.MeteredID.ITEM_GENERATION
+    start = datetime(2026, 1, 2, tzinfo=UTC)
+    resources = [
+        models.ResourceAccess(
+            user_id=user.id,
+            product_id=models.ProductID.SUBSCRIPTION_GOLD,
+            started_datetime=start,
+            ended_datetime=start + timedelta(days=1),
+        ),
+        models.ResourceAccess(
+            user_id=user.id,
+            product_id=models.ProductID.SUBSCRIPTION_SILVER,
+            started_datetime=None,
+        ),
+    ]
+    await db_connection.insert(
+        [
+            models.MeteredUsage(
+                user_id=user.id,
+                metered_id=meter,
+                metered_date=start.date() + timedelta(days=offset),
+                metered_usage=amount,
+            )
+            for offset, amount in [(-1, 1), (0, 2), (1, 4), (2, 8)]
+        ]
+    )
+    assert await get_user_metered_usage_cycle(
+        config, resources, db_connection, user
+    ) == {meter: 6}
