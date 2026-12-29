@@ -155,9 +155,7 @@ from iceaxe import DBConnection
 from iceaxe.mountaineer import DatabaseDependencies
 from mountaineer import CoreDependencies
 from mountaineer_auth import AuthDependencies
-from mountaineer_billing import (
-    Prepaid, ResourceExhausted, StripeError, UsageAlreadyRecorded,
-)
+from mountaineer_billing import Prepaid, ResourceExhausted, UsageAlreadyRecorded
 
 from myapp.config import AppConfig
 from myapp.enums import CREDIT_PACK, MeteredID
@@ -201,16 +199,13 @@ worker finish. Buying a pack does not authorize future charges.
 ```python
 @router.post("/buy")
 async def buy(account: Account, purchase_id: UUID):
-    try:
-        url = await account.checkout(
-            product_id=CREDIT_PACK.id,
-            price_id=price.id,
-            operation_id=purchase_id,
-            success_url=RETURN_URL,
-            cancel_url=RETURN_URL,
-        )
-    except StripeError as error:
-        raise HTTPException(502, "Could not open Checkout.") from error
+    url = await account.checkout(
+        product_id=CREDIT_PACK.id,
+        price_id=price.id,
+        operation_id=purchase_id,
+        success_url=RETURN_URL,
+        cancel_url=RETURN_URL,
+    )
     return RedirectResponse(url, status_code=303)
 ```
 
