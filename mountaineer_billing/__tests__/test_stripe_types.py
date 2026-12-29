@@ -4,6 +4,9 @@ from statistics import median
 from time import perf_counter
 from uuid import uuid4
 
+import pytest
+from pydantic import ValidationError
+
 from mountaineer_billing.__tests__.daemons.payloads import (
     API_VERSION,
     build_checkout_session_payload,
@@ -97,3 +100,43 @@ def test_checkout_session_round_trip_is_fast() -> None:
         f"{median(serialize_timings):.6f}s, "
         f"expected under {WARM_SERIALIZE_MEDIAN_MAX_SECONDS:.6f}s"
     )
+
+
+@pytest.mark.parametrize("api_version", ["2025-03-31.basil", "2026-03-25.dahlia"])
+@pytest.mark.parametrize("account_type", ["account", "self", "stripe"])
+def test_checkout_merchant_of_record_round_trip(
+    api_version: str, account_type: str
+) -> None:
+    from mountaineer_billing.stripe.v2025_03_31_basil.models.checkout import (
+        Session as BasilSession,
+    )
+    from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import (
+        Session as DahliaSession,
+    )
+
+    _, payload = _load_checkout_session_payload()
+    payload[VERSION_DISCRIMINATOR_FIELD] = api_version
+    payload["automatic_tax"] = {
+        "enabled": True,
+        "liability": {"type": account_type},
+        "status": "complete",
+    }
+    payload["invoice_creation"] = {
+        "enabled": True,
+        "invoice_data": {"issuer": {"type": account_type}},
+    }
+    model = StripeCheckoutSessionAdapter.validate_python(
+        payload, api_version=api_version
+    )
+    assert model is not None
+    serialized = model.model_dump(mode="json")
+    restored = StripeCheckoutSessionAdapter.validate_python(serialized)
+    assert isinstance(restored, (BasilSession, DahliaSession))
+    assert restored.automatic_tax.liability is not None
+    assert restored.automatic_tax.liability.type == account_type
+    assert restored.invoice_creation is not None
+    assert restored.invoice_creation.invoice_data.issuer is not None
+    assert restored.invoice_creation.invoice_data.issuer.type == account_type
+    payload["automatic_tax"]["liability"]["type"] = "unknown"
+    with pytest.raises(ValidationError):
+        StripeCheckoutSessionAdapter.validate_python(payload, api_version=api_version)

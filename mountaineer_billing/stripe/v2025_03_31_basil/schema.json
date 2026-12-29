@@ -6323,7 +6323,8 @@
             "description": "Type of the account referenced.",
             "enum": [
               "account",
-              "self"
+              "self",
+              "stripe"
             ],
             "type": "string"
           }

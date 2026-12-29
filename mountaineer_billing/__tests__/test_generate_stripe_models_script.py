@@ -636,3 +636,32 @@ def test_generated_types_module_resolves_version_specific_models(
         assert not hasattr(generated_types, "parse_event_payload")
     finally:
         sys.path.remove(str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "version", ["2025-02-24.acacia", "2025-03-31.basil", "2026-03-25.dahlia"]
+)
+def test_codegen_preserves_managed_payments_account_type(version: str) -> None:
+    schema = _make_schema(
+        version=version,
+        title="Managed Payments",
+        extra_schemas={
+            "connect_account_reference": {
+                "type": "object",
+                "properties": {"type": {"type": "string", "enum": ["account", "self"]}},
+            },
+        },
+    )
+    schema["components"]["schemas"]["checkout.session"]["properties"]["issuer"] = {
+        "$ref": "#/components/schemas/connect_account_reference"
+    }
+    for _ in range(2):
+        schema = stripe_codegen._prune_schema_for_codegen(schema)
+        values = schema["components"]["schemas"]["connect_account_reference"][
+            "properties"
+        ]["type"]["enum"]
+        assert values == (
+            ["account", "self", "stripe"]
+            if version >= "2025-03-31"
+            else ["account", "self"]
+        )
