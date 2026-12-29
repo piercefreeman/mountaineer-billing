@@ -1,20 +1,34 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from types import TracebackType
 from typing import Protocol
 
 from rich.console import Console
 from rich.progress import (
-    BarColumn,
     Progress,
     SpinnerColumn,
-    TaskID,
     TextColumn,
     TimeElapsedColumn,
 )
+from rich.text import Text
 
 from mountaineer_billing.logging import LOGGER
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 1:
+        return "<1s"
+    rounded_seconds = round(seconds)
+    hours, remainder = divmod(rounded_seconds, 3600)
+    minutes, remaining_seconds = divmod(remainder, 60)
+
+    if hours:
+        return f"{hours}h{minutes:02d}m{remaining_seconds:02d}s"
+    if minutes:
+        return f"{minutes}m{remaining_seconds:02d}s"
+    return f"{remaining_seconds}s"
 
 
 class SyncDownReporter(Protocol):
@@ -42,7 +56,9 @@ class SyncDownReporter(Protocol):
         objects_per_second: float,
     ) -> None: ...
 
-    def queue_materialization(self, *, customer_count: int) -> None: ...
+    def queue_materialization(
+        self, *, customer_count: int
+    ) -> Callable[[int], None] | None: ...
 
     def complete_sync(
         self,
@@ -82,8 +98,6 @@ class LoggingSyncDownReporter:
         elapsed_seconds: float,
         objects_per_second: float,
     ) -> None:
-        from mountaineer_billing.cli.sync_down import format_duration
-
         LOGGER.info(
             "Stripe %s sync progress: %s objects synced in %s at %.1f objects/sec",
             object_type,
@@ -100,8 +114,6 @@ class LoggingSyncDownReporter:
         elapsed_seconds: float,
         objects_per_second: float,
     ) -> None:
-        from mountaineer_billing.cli.sync_down import format_duration
-
         LOGGER.info(
             "Synced %s Stripe %s objects in %s at %.1f objects/sec",
             synced_count,
@@ -124,8 +136,6 @@ class LoggingSyncDownReporter:
         price_mappings_upserted: int,
         customers_enqueued: int,
     ) -> None:
-        from mountaineer_billing.cli.sync_down import format_duration
-
         LOGGER.info(
             "Completed Stripe sync down in %s: %s Stripe objects synced, %s price mappings upserted, %s customers enqueued",
             format_duration(elapsed_seconds),
@@ -145,16 +155,18 @@ class RichSyncDownReporter(AbstractContextManager["RichSyncDownReporter"]):
         self.console = console or Console(stderr=True)
         self.progress = Progress(
             SpinnerColumn(style="cyan"),
-            TextColumn("{task.description:<18}"),
-            BarColumn(bar_width=20, style="cyan", pulse_style="cyan"),
-            TextColumn("{task.fields[synced]:>10} synced"),
-            TextColumn("{task.fields[rate]:>8} /s", style="dim"),
+            TextColumn("{task.description}", markup=False),
+            TextColumn("{task.fields[detail]}", style="dim", markup=False),
             TimeElapsedColumn(),
             console=self.console,
-            auto_refresh=False,
-            transient=False,
+            transient=True,
+            refresh_per_second=8,
+            disable=not self.console.is_interactive,
         )
-        self.task_ids: dict[str, TaskID] = {}
+        self.task = self.progress.add_task(
+            "", total=None, start=False, visible=False, detail=""
+        )
+        self.skipped = 0
 
     def __enter__(self) -> RichSyncDownReporter:
         self.progress.start()
@@ -166,23 +178,19 @@ class RichSyncDownReporter(AbstractContextManager["RichSyncDownReporter"]):
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        self.progress.stop()
-        return None
+        if self.console.is_interactive:
+            self.progress.stop()
 
     def start_sync(self, *, api_version: str | None) -> None:
+        self.skipped = 0
         self.console.print(
-            f"Stripe sync down using API version {api_version}",
-            style="bold",
+            Text.assemble("Syncing Stripe", (f"  API {api_version}", "dim"))
         )
 
     def start_endpoint(self, *, object_type: str) -> None:
-        self.task_ids[object_type] = self.progress.add_task(
-            object_type,
-            total=None,
-            synced="0",
-            rate="0.0",
+        self.progress.reset(
+            self.task, visible=True, description=f"Syncing {object_type}", detail=""
         )
-        self.progress.refresh()
 
     def update_endpoint(
         self,
@@ -192,13 +200,13 @@ class RichSyncDownReporter(AbstractContextManager["RichSyncDownReporter"]):
         elapsed_seconds: float,
         objects_per_second: float,
     ) -> None:
-        del elapsed_seconds
-        self.progress.update(
-            self.task_ids[object_type],
-            synced=f"{synced_count:,}",
-            rate=f"{objects_per_second:.1f}",
-        )
-        self.progress.refresh()
+        detail = f"{synced_count:,} synced · {objects_per_second:.1f}/s"
+        if self.console.is_interactive:
+            self.progress.update(self.task, detail=detail)
+        else:
+            self.console.print(
+                Text(f"  {object_type}  {detail} · {format_duration(elapsed_seconds)}")
+            )
 
     def complete_endpoint(
         self,
@@ -208,24 +216,37 @@ class RichSyncDownReporter(AbstractContextManager["RichSyncDownReporter"]):
         elapsed_seconds: float,
         objects_per_second: float,
     ) -> None:
-        del elapsed_seconds
-        task_id = self.task_ids[object_type]
-        completed = max(synced_count, 1)
-        self.progress.update(
-            task_id,
-            total=completed,
-            completed=completed,
-            synced=f"{synced_count:,}",
-            rate=f"{objects_per_second:.1f}",
-        )
-        self.progress.stop_task(task_id)
-        self.progress.refresh()
-
-    def queue_materialization(self, *, customer_count: int) -> None:
+        self.progress.update(self.task, visible=False, refresh=True)
+        detail = f"{synced_count:,} synced"
+        if synced_count and elapsed_seconds >= 1:
+            detail += f" · {objects_per_second:.1f}/s"
         self.console.print(
-            f"Queueing subscription materialization for {customer_count:,} customers",
-            style="dim",
+            Text.assemble(
+                ("✓ ", "green"),
+                object_type,
+                (f"  {detail} · {format_duration(elapsed_seconds)}", "dim"),
+            )
         )
+
+    def queue_materialization(
+        self, *, customer_count: int
+    ) -> Callable[[int], None] | None:
+        if not self.console.is_interactive:
+            self.console.print(
+                Text(f"Queueing workflows for {customer_count:,} customers")
+            )
+            return None
+        self.progress.reset(
+            self.task,
+            visible=True,
+            description="Queueing workflows",
+            detail=f"0/{customer_count:,}",
+        )
+
+        def update(attempted: int) -> None:
+            self.progress.update(self.task, detail=f"{attempted:,}/{customer_count:,}")
+
+        return update
 
     def complete_sync(
         self,
@@ -235,19 +256,23 @@ class RichSyncDownReporter(AbstractContextManager["RichSyncDownReporter"]):
         price_mappings_upserted: int,
         customers_enqueued: int,
     ) -> None:
-        from mountaineer_billing.cli.sync_down import format_duration
-
-        self.console.print(
-            "Stripe sync down complete in "
-            f"{format_duration(elapsed_seconds)} "
-            f"({total_synced:,} objects, {price_mappings_upserted:,} price mappings, "
-            f"{customers_enqueued:,} customers enqueued)",
-            style="bold",
+        self.progress.update(self.task, visible=False, refresh=True)
+        message = Text.assemble(
+            ("! ", "yellow") if self.skipped else ("✓ ", "green"),
+            f"Synced {total_synced:,} objects in {format_duration(elapsed_seconds)}",
+            (
+                f" · {price_mappings_upserted:,} price mappings · {customers_enqueued:,} workflows queued",
+                "dim",
+            ),
         )
+        if self.skipped:
+            message.append(f" · {self.skipped:,} skipped", style="yellow")
+        self.console.print(message)
 
     def warning(self, message: str, *args: object) -> None:
-        formatted_message = message % args if args else message
-        self.console.print(f"Warning: {formatted_message}", style="yellow")
+        self.skipped += 1
+        detail = message % args if args else message
+        self.console.print(Text(f"! {detail}", style="yellow"))
 
 
 __all__ = [

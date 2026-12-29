@@ -197,10 +197,10 @@ async def sync_down_command(
 
     async def handler(db_connection: DBConnection) -> None:
         with RichSyncDownReporter() as reporter:
-            await StripeSyncDown(config=config).sync_objects(
-                db_connection,
-                reporter=reporter,
-            )
+            sync = StripeSyncDown(config=config)
+            if reporter.console.is_interactive:
+                sync.progress_log_interval_seconds = 0.25
+            await sync.sync_objects(db_connection, reporter=reporter)
 
     await run_with_db_connection(config=config, handler=handler)
 
