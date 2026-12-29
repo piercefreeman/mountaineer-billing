@@ -45,7 +45,7 @@ async def stripe_webhook(
     ),
     db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
 ) -> dict[str, str | bool]:
-    if not config.STRIPE_WEBHOOK_SECRET or not config.STRIPE_API_KEY:
+    if not config.stripe_configured:
         raise HTTPException(503, "Stripe billing is not configured")
     payload = await request.body()
     signature_header = request.headers.get("stripe-signature", "")

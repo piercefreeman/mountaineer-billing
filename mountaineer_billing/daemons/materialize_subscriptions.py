@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Protocol, runtime_checkable
 from uuid import UUID
 
 from iceaxe import DBConnection, column, delete, or_, select
@@ -22,33 +21,11 @@ from mountaineer_billing.stripe.types import (
 
 from .reload_stripe_object import (
     get_billing_config,
+    nested_id as nested_stripe_id,
     to_datetime,
     utcnow,
-    validate_prepaid_payment,
+    validate_prepaid_checkout,
 )
-
-
-@runtime_checkable
-class HasStripeId(Protocol):
-    id: str
-
-
-@runtime_checkable
-class HasStripeRoot(Protocol):
-    root: str | None
-
-
-def nested_stripe_id(value: object) -> str | None:
-    if isinstance(value, str):
-        return value
-
-    if isinstance(value, HasStripeRoot):
-        return value.root
-
-    if isinstance(value, HasStripeId):
-        return value.id
-
-    return None
 
 
 def subscription_items(payload: StripeSubscriptionPayload) -> Sequence[object]:
@@ -212,25 +189,29 @@ class LoadMaterializationContextResponse(BaseModel):
     def validated_prepaid_terms(
         self, session: StripeCheckoutSessionPayload
     ) -> PrepaidTerms | None:
-        """Only checkouts without saved terms may use the current catalog."""
+        """Resolve a paid session against the account being rebuilt.
+
+        The caller skips unpaid sessions. For a generic checkout there are
+        no saved terms, so the caller looks up the price in the catalog.
+        For a prepaid purchase, recheck ownership and payment even when the
+        webhook already succeeded. A later replay can target a different
+        account, and the catalog may have changed since purchase.
+
+        Let validation errors abort the rebuild. Treating a mismatch as
+        missing terms would grant the current pack to the wrong account.
+        """
         if session is None:
             return None
         terms = self.prepaid_terms.get(session.id)
         if terms is None:
             return None
 
-        # A replay must match the offer to both the session and the local account.
-        if (
-            terms.user_id != str(self.user_id)
-            or terms.stripe_customer_id != self.stripe_customer_id
-            or nested_stripe_id(session.customer) != terms.stripe_customer_id
-            or session.client_reference_id != terms.user_id
-            or not nested_stripe_id(session.payment_intent)
-            or nested_stripe_id(session.subscription)
-        ):
-            raise ValueError(f"Prepaid checkout account mismatch for {session.id}")
-        validate_prepaid_payment(session, terms)
-        return terms
+        return validate_prepaid_checkout(
+            session,
+            terms,
+            user_id=self.user_id,
+            stripe_customer_id=self.stripe_customer_id,
+        )
 
 
 class CheckoutSessionMaterializedRecord(BaseModel):
@@ -683,7 +664,18 @@ async def persist_materialized_subscription_state(
     config: BillingConfig = Depend(get_billing_config),  # type: ignore[assignment]
     db_connection: DBConnection = Depend(DatabaseDependencies.get_db_connection),  # type: ignore[assignment]
 ) -> MaterializeSubscriptionsResponse:
-    """Replace the persisted billing projection with the rebuilt customer state."""
+    """Replace one customer's billing rows without losing newer purchases.
+
+    One worker can read an unpaid checkout, pause, and resume after a
+    second worker has already granted the credits. Locking the user alone
+    would serialize the writes but still let the older result win.
+
+    1. Lock the user and verify the Stripe customer link.
+    2. Compare the checkout timestamps used to build this result with the
+       current mirror. If they differ, rebuild under the lock.
+    3. Replace the Stripe projections and mark the customer clean in one
+       transaction. Keep local grants, refill receipts and usage intact.
+    """
 
     now = utcnow()
     projection_state = config.BILLING_MODELS.PROJECTION_STATE(

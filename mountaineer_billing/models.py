@@ -177,7 +177,13 @@ class StripeEvent(CreatedAtMixin, autodetect=False):
 
 
 class PrepaidTerms(BaseModel, frozen=True):
-    """The single pack offered to this customer when Checkout was opened."""
+    """The pack offered at Checkout, independent of later catalog changes.
+
+    Stripe reports the price and quantity of packs, while the application
+    defines how many units a pack grants. Keep both the amount in the
+    currency's minor unit and the meter allocation so a replay can verify
+    what was paid and restore exactly what was sold.
+    """
 
     user_id: str
     stripe_customer_id: str
@@ -188,6 +194,18 @@ class PrepaidTerms(BaseModel, frozen=True):
     units: PositiveInt
     amount: PositiveInt
     currency: str
+
+    def matches_account(
+        self, user_id: UUID | str | None, stripe_customer_id: str | None
+    ) -> bool:
+        return (
+            user_id is not None
+            and str(user_id) == self.user_id
+            and stripe_customer_id == self.stripe_customer_id
+        )
+
+    def matches_amount(self, amount: int | None, currency: str | None) -> bool:
+        return amount == self.amount and currency == self.currency
 
 
 class StripeObject(TimestampedMixin, autodetect=False):

@@ -26,6 +26,7 @@ from mountaineer_billing import (
 from mountaineer_billing.__tests__ import conf_models as models
 from mountaineer_billing.__tests__.daemons.payloads import (
     API_VERSION,
+    build_customer_payload,
     build_one_time_price,
 )
 from mountaineer_billing.daemons.materialize_subscriptions import (
@@ -246,12 +247,17 @@ async def deliver(
     await stripe_webhook(request, account.config, account.db)
 
 
-async def test_disabled_billing_rejects_empty_signing_secret(
-    config: models.AppConfig, db_connection: DBConnection, user: models.User
+@pytest.mark.parametrize("missing", ["STRIPE_API_KEY", "STRIPE_WEBHOOK_SECRET"])
+async def test_webhook_requires_both_stripe_credentials(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+    user: models.User,
+    missing: str,
 ) -> None:
+    config = refill_config(config).model_copy(update={missing: ""})
     account = Prepaid(config, db_connection, user, METER)
     with pytest.raises(HTTPException) as exc:
-        await deliver(account, secret=b"")
+        await deliver(account, secret=config.STRIPE_WEBHOOK_SECRET.encode())
     assert exc.value.status_code == 503
     assert await db_connection.exec(select(models.StripeEvent)) == []
 
@@ -472,6 +478,9 @@ async def test_paid_checkout_recovers_from_stripe_and_survives_concurrent_delive
     config: models.AppConfig,
 ) -> None:
     account, session = purchase
+    session["customer"] = build_customer_payload(
+        customer_id="cus_pack", user_id=account.user.id
+    )
     await account.db.exec(delete(models.StripeObject))
     await account.db.exec(delete(models.ProductPrice))
 
@@ -493,15 +502,21 @@ async def test_paid_checkout_recovers_from_stripe_and_survives_concurrent_delive
         ("currency", "eur"),
         ("amount_total", 1),
         ("payment_intent", None),
+        ("payment_intent", ""),
+        ("subscription", "sub_other"),
         ("mode", "setup"),
         ("status", "open"),
         ("metadata", {}),
         ("units", 500),
-        ("price", "price_other"),
-        ("quantity", 2),
-        ("quantity", 0),
-        ("quantity", None),
-        ("item_total", 1),
+        ("price", {"id": "price_other"}),
+        ("price", {"unit_amount": 1}),
+        ("price", {"currency": "eur"}),
+        ("item", {"quantity": 2}),
+        ("item", {"quantity": 0}),
+        ("item", {"quantity": None}),
+        ("item", {"amount_total": 1}),
+        ("item", {"amount_subtotal": 1}),
+        ("item", {"currency": "eur"}),
         ("extra_item", True),
     ],
 )
@@ -516,12 +531,9 @@ async def test_checkout_rejects_mismatch_before_replacing_snapshot(
         metadata[PREPAID_TERMS_KEY] = json.dumps({**terms, "units": value})
     elif field == "extra_item":
         items.append({**items[0], "id": "li_other"})
-    elif field == "price":
-        items[0]["price"]["id"] = value
-    elif field == "quantity":
-        items[0]["quantity"] = value
-    elif field == "item_total":
-        items[0]["amount_total"] = value
+    elif field in ("price", "item"):
+        target = items[0]["price"] if field == "price" else items[0]
+        target.update(value)
     else:
         session[field] = value
     payload = Session.model_validate(session)
@@ -556,6 +568,17 @@ async def refill_status(account: Prepaid) -> AutoRefill:
     status = await account.refill_status()
     assert status is not None
     return status
+
+
+async def test_refill_setup_requires_off_session_authorization(
+    account: Prepaid, payments: StripeMocks
+) -> None:
+    await setup(account)
+    payments.setup.return_value.setup_intent.usage = "on_session"
+    with pytest.raises(ValueError, match="Invalid auto-refill authorization"):
+        await deliver(account)
+    assert not (await refill_status(account)).enabled
+    payments.create.assert_not_awaited()
 
 
 async def test_opt_in_threshold_and_replay(
