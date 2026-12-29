@@ -252,6 +252,7 @@ if TYPE_CHECKING:
     from .v2023_08_16.models import CustomerModel as v2023_08_16_customer
     from .v2023_08_16.models import Event as v2023_08_16_event
     from .v2023_08_16.models import InvoiceModel as v2023_08_16_invoice
+    from .v2023_08_16.models import LineItem as v2023_08_16_line_item
     from .v2023_08_16.models import PaymentIntent as v2023_08_16_payment_intent
     from .v2023_08_16.models import Price as v2023_08_16_price
     from .v2023_08_16.models import ProductModel as v2023_08_16_product
@@ -261,6 +262,7 @@ if TYPE_CHECKING:
     from .v2023_10_16.models import CustomerModel as v2023_10_16_customer
     from .v2023_10_16.models import Event as v2023_10_16_event
     from .v2023_10_16.models import InvoiceModel as v2023_10_16_invoice
+    from .v2023_10_16.models import LineItem as v2023_10_16_line_item
     from .v2023_10_16.models import PaymentIntent as v2023_10_16_payment_intent
     from .v2023_10_16.models import Price as v2023_10_16_price
     from .v2023_10_16.models import ProductModel as v2023_10_16_product
@@ -270,6 +272,7 @@ if TYPE_CHECKING:
     from .v2024_04_03.models import CustomerModel as v2024_04_03_customer
     from .v2024_04_03.models import Event as v2024_04_03_event
     from .v2024_04_03.models import InvoiceModel as v2024_04_03_invoice
+    from .v2024_04_03.models import LineItem as v2024_04_03_line_item
     from .v2024_04_03.models import PaymentIntent as v2024_04_03_payment_intent
     from .v2024_04_03.models import Price as v2024_04_03_price
     from .v2024_04_03.models import ProductModel as v2024_04_03_product
@@ -279,6 +282,7 @@ if TYPE_CHECKING:
     from .v2024_04_10.models import CustomerModel as v2024_04_10_customer
     from .v2024_04_10.models import Event as v2024_04_10_event
     from .v2024_04_10.models import InvoiceModel as v2024_04_10_invoice
+    from .v2024_04_10.models import LineItem as v2024_04_10_line_item
     from .v2024_04_10.models import PaymentIntent as v2024_04_10_payment_intent
     from .v2024_04_10.models import Price as v2024_04_10_price
     from .v2024_04_10.models import ProductModel as v2024_04_10_product
@@ -288,6 +292,7 @@ if TYPE_CHECKING:
     from .v2024_06_20.models import CustomerModel as v2024_06_20_customer
     from .v2024_06_20.models import Event as v2024_06_20_event
     from .v2024_06_20.models import InvoiceModel as v2024_06_20_invoice
+    from .v2024_06_20.models import LineItem as v2024_06_20_line_item
     from .v2024_06_20.models import PaymentIntent as v2024_06_20_payment_intent
     from .v2024_06_20.models import Price as v2024_06_20_price
     from .v2024_06_20.models import ProductModel as v2024_06_20_product
@@ -297,6 +302,7 @@ if TYPE_CHECKING:
     from .v2024_09_30_acacia.models import CustomerModel as v2024_09_30_acacia_customer
     from .v2024_09_30_acacia.models import Event as v2024_09_30_acacia_event
     from .v2024_09_30_acacia.models import InvoiceModel as v2024_09_30_acacia_invoice
+    from .v2024_09_30_acacia.models import LineItem as v2024_09_30_acacia_line_item
     from .v2024_09_30_acacia.models import (
         PaymentIntent as v2024_09_30_acacia_payment_intent,
     )
@@ -312,6 +318,7 @@ if TYPE_CHECKING:
     from .v2024_10_28_acacia.models import CustomerModel as v2024_10_28_acacia_customer
     from .v2024_10_28_acacia.models import Event as v2024_10_28_acacia_event
     from .v2024_10_28_acacia.models import InvoiceModel as v2024_10_28_acacia_invoice
+    from .v2024_10_28_acacia.models import LineItem as v2024_10_28_acacia_line_item
     from .v2024_10_28_acacia.models import (
         PaymentIntent as v2024_10_28_acacia_payment_intent,
     )
@@ -327,6 +334,7 @@ if TYPE_CHECKING:
     from .v2024_11_20_acacia.models import CustomerModel as v2024_11_20_acacia_customer
     from .v2024_11_20_acacia.models import Event as v2024_11_20_acacia_event
     from .v2024_11_20_acacia.models import InvoiceModel as v2024_11_20_acacia_invoice
+    from .v2024_11_20_acacia.models import LineItem as v2024_11_20_acacia_line_item
     from .v2024_11_20_acacia.models import (
         PaymentIntent as v2024_11_20_acacia_payment_intent,
     )
@@ -342,6 +350,7 @@ if TYPE_CHECKING:
     from .v2024_12_18_acacia.models import CustomerModel as v2024_12_18_acacia_customer
     from .v2024_12_18_acacia.models import Event as v2024_12_18_acacia_event
     from .v2024_12_18_acacia.models import InvoiceModel as v2024_12_18_acacia_invoice
+    from .v2024_12_18_acacia.models import LineItem as v2024_12_18_acacia_line_item
     from .v2024_12_18_acacia.models import (
         PaymentIntent as v2024_12_18_acacia_payment_intent,
     )
@@ -357,6 +366,7 @@ if TYPE_CHECKING:
     from .v2025_01_27_acacia.models import CustomerModel as v2025_01_27_acacia_customer
     from .v2025_01_27_acacia.models import Event as v2025_01_27_acacia_event
     from .v2025_01_27_acacia.models import InvoiceModel as v2025_01_27_acacia_invoice
+    from .v2025_01_27_acacia.models import LineItem as v2025_01_27_acacia_line_item
     from .v2025_01_27_acacia.models import (
         PaymentIntent as v2025_01_27_acacia_payment_intent,
     )
@@ -372,6 +382,7 @@ if TYPE_CHECKING:
     from .v2025_02_24_acacia.models import CustomerModel as v2025_02_24_acacia_customer
     from .v2025_02_24_acacia.models import Event as v2025_02_24_acacia_event
     from .v2025_02_24_acacia.models import InvoiceModel as v2025_02_24_acacia_invoice
+    from .v2025_02_24_acacia.models import LineItem as v2025_02_24_acacia_line_item
     from .v2025_02_24_acacia.models import (
         PaymentIntent as v2025_02_24_acacia_payment_intent,
     )
@@ -387,6 +398,7 @@ if TYPE_CHECKING:
     from .v2025_03_31_basil.models import CustomerModel as v2025_03_31_basil_customer
     from .v2025_03_31_basil.models import Event as v2025_03_31_basil_event
     from .v2025_03_31_basil.models import InvoiceModel as v2025_03_31_basil_invoice
+    from .v2025_03_31_basil.models import LineItem as v2025_03_31_basil_line_item
     from .v2025_03_31_basil.models import (
         PaymentIntent as v2025_03_31_basil_payment_intent,
     )
@@ -402,6 +414,7 @@ if TYPE_CHECKING:
     from .v2025_04_30_basil.models import CustomerModel as v2025_04_30_basil_customer
     from .v2025_04_30_basil.models import Event as v2025_04_30_basil_event
     from .v2025_04_30_basil.models import InvoiceModel as v2025_04_30_basil_invoice
+    from .v2025_04_30_basil.models import LineItem as v2025_04_30_basil_line_item
     from .v2025_04_30_basil.models import (
         PaymentIntent as v2025_04_30_basil_payment_intent,
     )
@@ -417,6 +430,7 @@ if TYPE_CHECKING:
     from .v2025_05_28_basil.models import CustomerModel as v2025_05_28_basil_customer
     from .v2025_05_28_basil.models import Event as v2025_05_28_basil_event
     from .v2025_05_28_basil.models import InvoiceModel as v2025_05_28_basil_invoice
+    from .v2025_05_28_basil.models import LineItem as v2025_05_28_basil_line_item
     from .v2025_05_28_basil.models import (
         PaymentIntent as v2025_05_28_basil_payment_intent,
     )
@@ -432,6 +446,7 @@ if TYPE_CHECKING:
     from .v2025_06_30_basil.models import CustomerModel as v2025_06_30_basil_customer
     from .v2025_06_30_basil.models import Event as v2025_06_30_basil_event
     from .v2025_06_30_basil.models import InvoiceModel as v2025_06_30_basil_invoice
+    from .v2025_06_30_basil.models import LineItem as v2025_06_30_basil_line_item
     from .v2025_06_30_basil.models import (
         PaymentIntent as v2025_06_30_basil_payment_intent,
     )
@@ -447,6 +462,7 @@ if TYPE_CHECKING:
     from .v2025_07_30_basil.models import CustomerModel as v2025_07_30_basil_customer
     from .v2025_07_30_basil.models import Event as v2025_07_30_basil_event
     from .v2025_07_30_basil.models import InvoiceModel as v2025_07_30_basil_invoice
+    from .v2025_07_30_basil.models import LineItem as v2025_07_30_basil_line_item
     from .v2025_07_30_basil.models import (
         PaymentIntent as v2025_07_30_basil_payment_intent,
     )
@@ -462,6 +478,7 @@ if TYPE_CHECKING:
     from .v2025_08_27_basil.models import CustomerModel as v2025_08_27_basil_customer
     from .v2025_08_27_basil.models import Event as v2025_08_27_basil_event
     from .v2025_08_27_basil.models import InvoiceModel as v2025_08_27_basil_invoice
+    from .v2025_08_27_basil.models import LineItem as v2025_08_27_basil_line_item
     from .v2025_08_27_basil.models import (
         PaymentIntent as v2025_08_27_basil_payment_intent,
     )
@@ -477,6 +494,7 @@ if TYPE_CHECKING:
     from .v2025_09_30_clover.models import CustomerModel as v2025_09_30_clover_customer
     from .v2025_09_30_clover.models import Event as v2025_09_30_clover_event
     from .v2025_09_30_clover.models import InvoiceModel as v2025_09_30_clover_invoice
+    from .v2025_09_30_clover.models import LineItem as v2025_09_30_clover_line_item
     from .v2025_09_30_clover.models import (
         PaymentIntent as v2025_09_30_clover_payment_intent,
     )
@@ -492,6 +510,7 @@ if TYPE_CHECKING:
     from .v2025_10_29_clover.models import CustomerModel as v2025_10_29_clover_customer
     from .v2025_10_29_clover.models import Event as v2025_10_29_clover_event
     from .v2025_10_29_clover.models import InvoiceModel as v2025_10_29_clover_invoice
+    from .v2025_10_29_clover.models import LineItem as v2025_10_29_clover_line_item
     from .v2025_10_29_clover.models import (
         PaymentIntent as v2025_10_29_clover_payment_intent,
     )
@@ -507,6 +526,7 @@ if TYPE_CHECKING:
     from .v2025_11_17_clover.models import CustomerModel as v2025_11_17_clover_customer
     from .v2025_11_17_clover.models import Event as v2025_11_17_clover_event
     from .v2025_11_17_clover.models import InvoiceModel as v2025_11_17_clover_invoice
+    from .v2025_11_17_clover.models import LineItem as v2025_11_17_clover_line_item
     from .v2025_11_17_clover.models import (
         PaymentIntent as v2025_11_17_clover_payment_intent,
     )
@@ -522,6 +542,7 @@ if TYPE_CHECKING:
     from .v2025_12_15_clover.models import CustomerModel as v2025_12_15_clover_customer
     from .v2025_12_15_clover.models import Event as v2025_12_15_clover_event
     from .v2025_12_15_clover.models import InvoiceModel as v2025_12_15_clover_invoice
+    from .v2025_12_15_clover.models import LineItem as v2025_12_15_clover_line_item
     from .v2025_12_15_clover.models import (
         PaymentIntent as v2025_12_15_clover_payment_intent,
     )
@@ -537,6 +558,7 @@ if TYPE_CHECKING:
     from .v2026_01_28_clover.models import CustomerModel as v2026_01_28_clover_customer
     from .v2026_01_28_clover.models import Event as v2026_01_28_clover_event
     from .v2026_01_28_clover.models import InvoiceModel as v2026_01_28_clover_invoice
+    from .v2026_01_28_clover.models import LineItem as v2026_01_28_clover_line_item
     from .v2026_01_28_clover.models import (
         PaymentIntent as v2026_01_28_clover_payment_intent,
     )
@@ -552,6 +574,7 @@ if TYPE_CHECKING:
     from .v2026_02_25_clover.models import CustomerModel as v2026_02_25_clover_customer
     from .v2026_02_25_clover.models import Event as v2026_02_25_clover_event
     from .v2026_02_25_clover.models import InvoiceModel as v2026_02_25_clover_invoice
+    from .v2026_02_25_clover.models import LineItem as v2026_02_25_clover_line_item
     from .v2026_02_25_clover.models import (
         PaymentIntent as v2026_02_25_clover_payment_intent,
     )
@@ -567,6 +590,7 @@ if TYPE_CHECKING:
     from .v2026_03_25_dahlia.models import CustomerModel as v2026_03_25_dahlia_customer
     from .v2026_03_25_dahlia.models import Event as v2026_03_25_dahlia_event
     from .v2026_03_25_dahlia.models import InvoiceModel as v2026_03_25_dahlia_invoice
+    from .v2026_03_25_dahlia.models import LineItem as v2026_03_25_dahlia_line_item
     from .v2026_03_25_dahlia.models import (
         PaymentIntent as v2026_03_25_dahlia_payment_intent,
     )
@@ -828,6 +852,33 @@ if TYPE_CHECKING:
         | v2026_02_25_clover_subscription
         | v2026_03_25_dahlia_subscription
         | None
+    )
+
+    StripeInvoiceLine: TypeAlias = (
+        v2023_08_16_line_item
+        | v2024_04_03_line_item
+        | v2023_10_16_line_item
+        | v2024_04_10_line_item
+        | v2024_06_20_line_item
+        | v2024_09_30_acacia_line_item
+        | v2024_10_28_acacia_line_item
+        | v2024_11_20_acacia_line_item
+        | v2024_12_18_acacia_line_item
+        | v2025_01_27_acacia_line_item
+        | v2025_02_24_acacia_line_item
+        | v2025_03_31_basil_line_item
+        | v2025_04_30_basil_line_item
+        | v2025_05_28_basil_line_item
+        | v2025_06_30_basil_line_item
+        | v2025_07_30_basil_line_item
+        | v2025_08_27_basil_line_item
+        | v2025_09_30_clover_line_item
+        | v2025_10_29_clover_line_item
+        | v2025_11_17_clover_line_item
+        | v2025_12_15_clover_line_item
+        | v2026_01_28_clover_line_item
+        | v2026_02_25_clover_line_item
+        | v2026_03_25_dahlia_line_item
     )
 
     StripeObjectPayload: TypeAlias = (

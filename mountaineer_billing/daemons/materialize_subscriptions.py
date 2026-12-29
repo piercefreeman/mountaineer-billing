@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from decimal import Decimal
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import UUID
 
 from iceaxe import DBConnection, column, delete, or_, select
@@ -15,6 +15,7 @@ from mountaineer_billing.models import PrepaidTerms, UserBillingMixin
 from mountaineer_billing.stripe.types import (
     StripeCheckoutSessionPayload,
     StripeInvoicePayload,
+    StripePricePayload,
     StripeSubscriptionPayload,
 )
 
@@ -26,21 +27,32 @@ from .reload_stripe_object import (
     validate_prepaid_checkout,
 )
 
+if TYPE_CHECKING:
+    from mountaineer_billing.stripe.types import StripeInvoiceLine
+
 PROJECTION_SOURCES = ("checkout.session", "invoice", "subscription")
 
 
-def invoice_line_price(line: object) -> tuple[str | None, int | None]:
+@runtime_checkable
+class _LegacyInvoiceLine(Protocol):
+    @property
+    def price(self) -> StripePricePayload: ...
+
+
+def invoice_line_price(line: StripeInvoiceLine) -> tuple[str | None, int | None]:
     """Invoice lines switched from price to pricing.price_details in Basil."""
-    price = getattr(line, "price", None)
-    if price is not None:
-        return price.id, price.unit_amount
-    pricing = getattr(line, "pricing", None)
-    if not pricing or not pricing.price_details:
+    if isinstance(line, _LegacyInvoiceLine):
+        if line.price is None:
+            return None, None
+        return line.price.id, line.price.unit_amount
+
+    pricing = line.pricing
+    if pricing is None or pricing.price_details is None:
         return None, None
     amount = pricing.unit_amount_decimal
     unit = (
         int(amount)
-        if isinstance(amount, Decimal) and amount == amount.to_integral_value()
+        if amount is not None and amount == amount.to_integral_value()
         else None
     )
     return nested_stripe_id(pricing.price_details.price), unit
@@ -256,7 +268,7 @@ class MaterializedSubscriptionState(BaseModel):
                 price_id, unit_amount = invoice_line_price(line)
                 if not price_id:
                     continue
-                parent = getattr(line, "parent", None)
+                parent = None if isinstance(line, _LegacyInvoiceLine) else line.parent
                 details = parent.subscription_item_details if parent else None
                 line_subscription = nested_stripe_id(line.subscription) or (
                     nested_stripe_id(details.subscription) if details else None
