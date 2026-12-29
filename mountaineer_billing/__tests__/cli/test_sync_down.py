@@ -289,7 +289,7 @@ async def test_sync_down_logs_progress_with_throughput_only(
     assert not any("ETA" in message for message in rendered_messages)
 
 
-def test_rich_sync_down_reporter_renders_terminal_progress() -> None:
+def test_sync_down_keeps_plain_progress_in_redirected_output() -> None:
     output = StringIO()
     console = Console(file=output, force_terminal=False, width=120)
 
@@ -317,12 +317,79 @@ def test_rich_sync_down_reporter_renders_terminal_progress() -> None:
         )
 
     rendered = output.getvalue()
-    assert "Stripe sync down using API version 2026-03-25.dahlia" in rendered
-    assert "charge" in rendered
-    assert "500 synced" in rendered
-    assert "50.0 /s" in rendered
-    assert "Queueing subscription materialization for 3 customers" in rendered
-    assert "Stripe sync down complete in 12s" in rendered
+    assert rendered.splitlines() == [
+        "Syncing Stripe  API 2026-03-25.dahlia",
+        "  charge  500 synced · 50.0/s · 10s",
+        "✓ charge  500 synced · 50.0/s · 10s",
+        "Queueing workflows for 3 customers",
+        "✓ Synced 500 objects in 12s · 2 price mappings · 3 workflows queued",
+    ]
+
+
+def test_terminal_tracks_one_active_step_and_keeps_completions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "xterm")
+    output = StringIO()
+    console = Console(
+        file=output, force_terminal=True, force_interactive=True, color_system=None
+    )
+    with RichSyncDownReporter(console=console) as reporter:
+        reporter.start_sync(api_version="test")
+        reporter.start_endpoint(object_type="charge")
+        reporter.update_endpoint(
+            object_type="charge",
+            synced_count=1250,
+            elapsed_seconds=10,
+            objects_per_second=125,
+        )
+        reporter.progress.refresh()
+        assert "Syncing charge 1,250 synced · 125.0/s" in output.getvalue()
+        reporter.complete_endpoint(
+            object_type="charge",
+            synced_count=1250,
+            elapsed_seconds=10,
+            objects_per_second=125,
+        )
+        reporter.start_endpoint(object_type="invoice")
+        assert len(reporter.progress.tasks) == 1
+        reporter.complete_endpoint(
+            object_type="invoice",
+            synced_count=0,
+            elapsed_seconds=0,
+            objects_per_second=0,
+        )
+        update = reporter.queue_materialization(customer_count=3)
+        assert update is not None
+        update(2)
+        reporter.progress.refresh()
+        assert "Queueing workflows 2/3" in output.getvalue()
+        reporter.complete_sync(
+            elapsed_seconds=12,
+            total_synced=1250,
+            price_mappings_upserted=0,
+            customers_enqueued=3,
+        )
+    rendered = output.getvalue()
+    assert rendered.count("✓ charge") == 1
+    assert rendered.count("✓ invoice  0 synced") == 1
+    assert "✓ Synced 1,250 objects" in rendered
+
+
+def test_sync_down_reports_partial_results_without_rendering_warning_markup() -> None:
+    output = StringIO()
+    with RichSyncDownReporter(console=Console(file=output, width=120)) as reporter:
+        reporter.warning("Skipping %s", "[red]cus_123[/red]")
+        reporter.complete_sync(
+            elapsed_seconds=60,
+            total_synced=10,
+            price_mappings_upserted=0,
+            customers_enqueued=4,
+        )
+    assert "! Skipping [red]cus_123[/red]" in output.getvalue()
+    assert "! Synced 10 objects in 1m00s" in output.getvalue()
+    assert "4 workflows queued · 1 skipped" in output.getvalue()
+    assert "✓" not in output.getvalue()
 
 
 def test_sync_down_command_invokes_batch_driver_with_rich_reporter(
@@ -332,7 +399,8 @@ def test_sync_down_command_invokes_batch_driver_with_rich_reporter(
     batch_driver = Mock()
     batch_driver.sync_objects = AsyncMock(return_value=None)
     reporter_context = MagicMock()
-    fake_reporter = object()
+    fake_reporter = Mock()
+    fake_reporter.console.is_interactive = True
     reporter_context.__enter__.return_value = fake_reporter
     reporter_context.__exit__.return_value = None
 
@@ -371,5 +439,6 @@ def test_sync_down_command_invokes_batch_driver_with_rich_reporter(
         fake_db_connection,
         reporter=fake_reporter,
     )
+    assert batch_driver.progress_log_interval_seconds == 0.25
     mock_reporter_cls.assert_called_once_with()
     mock_run_with_db.assert_awaited_once()

@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from mountaineer_billing.cli.sync_down_reporter import (
     LoggingSyncDownReporter,
     SyncDownReporter,
+    format_duration as format_duration,
 )
 from mountaineer_billing.cli.sync_up import (
     HasPriceMappingData,
@@ -74,18 +75,6 @@ class EndpointSyncProgress:
     started_at: float
     last_logged_at: float = 0.0
     last_logged_synced_count: int = 0
-
-
-def format_duration(seconds: float) -> str:
-    rounded_seconds = max(0, int(round(seconds)))
-    hours, remainder = divmod(rounded_seconds, 3600)
-    minutes, remaining_seconds = divmod(remainder, 60)
-
-    if hours:
-        return f"{hours}h{minutes:02d}m{remaining_seconds:02d}s"
-    if minutes:
-        return f"{minutes}m{remaining_seconds:02d}s"
-    return f"{remaining_seconds}s"
 
 
 SYNC_DOWN_ENDPOINTS = (
@@ -202,11 +191,14 @@ class StripeSyncDown:
                 reporter=reporter,
             )
 
+        update_queue = None
         if customer_ids_to_materialize:
-            reporter.queue_materialization(
+            update_queue = reporter.queue_materialization(
                 customer_count=len(customer_ids_to_materialize),
             )
-        for stripe_customer_id in sorted(customer_ids_to_materialize):
+        for attempted, stripe_customer_id in enumerate(
+            sorted(customer_ids_to_materialize), 1
+        ):
             try:
                 await run_workflow_nonblocking(
                     MaterializeSubscriptions().run,
@@ -218,9 +210,10 @@ class StripeSyncDown:
                     stripe_customer_id,
                     exc,
                 )
-                continue
-
-            summary.customers_enqueued += 1
+            else:
+                summary.customers_enqueued += 1
+            if update_queue is not None:
+                update_queue(attempted)
 
         reporter.complete_sync(
             elapsed_seconds=monotonic() - sync_started_at,

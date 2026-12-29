@@ -81,6 +81,21 @@ The sync CLI closes the loop on that model:
 - `stripe-sync materialize` rebuilds local billing projections for users that
   already have a Stripe customer id
 
+### Watching a Stripe import
+
+`billing-sync down` shows one active step on stderr. It reports elapsed
+time and throughput as Stripe returns pages. The import has no reliable
+object total, so each completed step leaves a count and duration.
+
+```text
+✓ charge  9,398 synced · 20.1/s · 7m48s
+✓ checkout.session  532 synced · 26.6/s · 20s
+```
+
+The final line counts saved objects, price mappings and queued workflows.
+A `!` marks skipped records or failed submissions. Redirected output keeps
+periodic updates and completed lines without terminal animation.
+
 ### 2. Raw Stripe Mirror
 
 Stripe webhooks are first persisted as immutable `StripeEvent` rows. From there,
