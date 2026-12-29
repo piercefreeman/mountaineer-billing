@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
-from iceaxe import DBConnection, delete, select
+from iceaxe import DBConnection, delete, or_, select
 from iceaxe.mountaineer import DatabaseDependencies
 from pydantic import BaseModel, Field
 from waymark import Depend, RetryPolicy, Workflow, action, workflow
@@ -666,18 +666,6 @@ async def persist_materialized_subscription_state(
 ) -> MaterializeSubscriptionsResponse:
     """Replace the persisted billing projection with the rebuilt customer state."""
 
-    user_rows = await db_connection.exec(
-        select(config.BILLING_MODELS.USER).where(
-            config.BILLING_MODELS.USER.id == state.user_id
-        )
-    )
-    if not user_rows:
-        raise ValueError(f"User {state.user_id} was not found")
-    user = user_rows[0]
-
-    if user.stripe_customer_id != state.stripe_customer_id:
-        user.stripe_customer_id = state.stripe_customer_id
-
     now = utcnow()
     projection_state = config.BILLING_MODELS.PROJECTION_STATE(
         stripe_customer_id=state.stripe_customer_id,
@@ -693,10 +681,30 @@ async def persist_materialized_subscription_state(
     )
 
     async with db_connection.transaction():
-        await db_connection.update([user])
+        users = config.BILLING_MODELS.USER
+        rows = await db_connection.exec(
+            select(users).where(users.id == state.user_id).for_update()
+        )
+        if not rows:
+            raise ValueError(f"User {state.user_id} was not found")
+        user = rows[0]
+        if (
+            user.stripe_customer_id
+            and user.stripe_customer_id != state.stripe_customer_id
+        ):
+            raise ValueError("Stripe customer does not match the linked user")
+        if not user.stripe_customer_id:
+            user.stripe_customer_id = state.stripe_customer_id
+            await db_connection.update([user])
+        # Rebuild only Stripe projections. Local grants have no Stripe provenance.
+        resource = config.BILLING_MODELS.RESOURCE_ACCESS
         await db_connection.exec(
-            delete(config.BILLING_MODELS.RESOURCE_ACCESS).where(
-                config.BILLING_MODELS.RESOURCE_ACCESS.user_id == state.user_id
+            delete(resource).where(
+                resource.user_id == state.user_id,
+                or_(
+                    resource.stripe_subscription_id != None,  # noqa: E711
+                    resource.stripe_price_id != None,  # noqa: E711
+                ),
             )
         )
         await db_connection.exec(

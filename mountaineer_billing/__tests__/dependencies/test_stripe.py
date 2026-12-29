@@ -33,7 +33,7 @@ async def test_checkout_builder(
     await db_connection.insert([product_price])
 
     with (
-        patch("stripe.Customer.create") as mocked_customer,
+        patch("stripe.Customer.create_async") as mocked_customer,
         patch("stripe.checkout.Session.create") as mocked_session,
     ):
         mocked_customer.return_value = stripe.Customer.construct_from(
@@ -66,7 +66,8 @@ async def test_checkout_builder(
             cancel_url="http://localhost:8000/cancel",
         )
         assert checkout_url == "TEST_URL"
-        mocked_customer.assert_called_once_with(
+        mocked_customer.assert_awaited_once_with(
+            idempotency_key=f"billing-customer-{user.id}",
             name="Guest Customer",
             email=user.email,
             metadata={INTERNAL_USER_ID_KEY: str(user.id)},
@@ -122,3 +123,21 @@ async def test_any_subscription(
         assert found_subscription.id == subscription.id
     else:
         assert found_subscription is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_checkouts_share_a_customer(config, user):
+    import asyncio
+
+    from mountaineer_billing.dependencies.metered import new_database_session
+
+    async def lookup():
+        async with new_database_session(config) as db:
+            return await BillingDependencies.stripe_customer_id_for_user(
+                user.model_copy(), config, db
+            )
+
+    with patch("stripe.Customer.create_async") as create:
+        create.return_value = stripe.Customer.construct_from({"id": "cus_first"}, None)
+        assert await asyncio.gather(lookup(), lookup()) == ["cus_first", "cus_first"]
+        create.assert_awaited_once()

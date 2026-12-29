@@ -19,6 +19,7 @@ from mountaineer_billing.daemons.reload_stripe_object import (
     to_datetime,
 )
 from mountaineer_billing.logging import LOGGER
+from mountaineer_billing.prepaid import handle_refill_event
 
 router = APIRouter(prefix="/external/billing")
 
@@ -132,6 +133,7 @@ async def stripe_webhook(
         raise ValueError("Failed to persist validated Stripe event")
 
     saved_event_id = upsert_results[0][0]
+    await handle_refill_event(event, config, db_connection)
     await ReloadStripeObject().run(event_id=saved_event_id)
 
     return dict(success=True, event_id=stripe_event_id)

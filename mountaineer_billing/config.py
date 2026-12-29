@@ -13,6 +13,8 @@ class BillingModels(BaseModel):
     RESOURCE_ACCESS: Type[models.ResourceAccess] = models.ResourceAccess
     SUBSCRIPTION: Type[models.Subscription] = models.Subscription
     METERED_USAGE: Type[models.MeteredUsage] = models.MeteredUsage
+    AUTO_REFILL: type[models.AutoRefill] | None = None
+    REFILL_PAYMENT: type[models.RefillPayment] | None = None
     PAYMENT: Type[models.Payment] = models.Payment
     CHECKOUT_SESSION: Type[models.CheckoutSession] = models.CheckoutSession
     STRIPE_EVENT: Type[models.StripeEvent] = models.StripeEvent
@@ -20,6 +22,12 @@ class BillingModels(BaseModel):
     PROJECTION_STATE: Type[models.BillingProjectionState] = (
         models.BillingProjectionState
     )
+
+    @model_validator(mode="after")
+    def check_refill_models(self) -> "BillingModels":
+        if (self.AUTO_REFILL is None) != (self.REFILL_PAYMENT is None):
+            raise ValueError("Configure AUTO_REFILL and REFILL_PAYMENT together")
+        return self
 
 
 class BillingConfig(BaseSettings):

@@ -14,7 +14,6 @@ from mountaineer_billing.config import BillingConfig
 from mountaineer_billing.products import (
     LicensedProduct,
     MeteredIDBase,
-    ProductIDBase,
 )
 
 
@@ -74,31 +73,26 @@ def get_user_allocation_metered(
     number of meteredids that the user has access to at the present moment.
 
     """
-    # Determine the resources that are relevant to this metered type
-    # The unit of the resource effectively equates to the amount of relevant products
-    product_id_units: defaultdict[ProductIDBase, float] = defaultdict(float)
+    products = {
+        product.id: product
+        for product in config.BILLING_PRODUCTS
+        if isinstance(product, LicensedProduct)
+    }
+    perpetual: defaultdict[MeteredIDBase, float] = defaultdict(float)
+    variable: defaultdict[MeteredIDBase, float] = defaultdict(float)
     for resource in resources:
-        product_id_units[resource.product_id] += resource.prorated_usage
-
-    # Now we determine what their overall metered object allocation is
-    # The only types of products with count-down allocations are LicensedProducts
-    metered_allocation: defaultdict[MeteredIDBase, float] = defaultdict(float)
-    for product in config.BILLING_PRODUCTS:
-        if product.id not in product_id_units:
+        product = products.get(resource.product_id)
+        if product is None:
             continue
-        if not isinstance(product, LicensedProduct):
-            continue
-        for metered in product.entitlements:
-            metered_allocation[metered.asset] += (
-                product_id_units[product.id] * metered.quantity
+        allocation = perpetual if resource.is_perpetual else variable
+        for entitlement in product.entitlements:
+            allocation[entitlement.asset] += (
+                resource.prorated_usage * entitlement.quantity
             )
 
     return {
-        metered_id: CapacityAllocation(
-            perpetual=0,
-            variable=int(
-                metered_allocation.get(metered_id, 0),
-            ),
+        meter: CapacityAllocation(
+            perpetual=int(perpetual[meter]), variable=int(variable[meter])
         )
-        for metered_id in config.BILLING_METERED
+        for meter in config.BILLING_METERED
     }

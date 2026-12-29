@@ -126,3 +126,11 @@ BILLING_METERED: dict[MeteredIDBase, MeteredDefinition] = {
         usage_rollup=RollupType.AGGREGATE,
     )
 }
+
+
+class AutoRefill(models.AutoRefill[MeteredID]):
+    pass
+
+
+class RefillPayment(models.RefillPayment[MeteredID]):
+    pass

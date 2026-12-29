@@ -25,7 +25,10 @@ from mountaineer_billing.stripe.v2026_03_25_dahlia.models import (
     ProductModel,
     SubscriptionModel,
 )
-from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import Session
+from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import (
+    PaymentStatus,
+    Session,
+)
 
 API_VERSION = "2026-03-25.dahlia"
 
@@ -110,7 +113,7 @@ def build_checkout_session_payload() -> tuple[Session, str | None]:
             livemode=False,
             mode="payment",
             payment_method_types=["card"],
-            payment_status="paid",
+            payment_status="unpaid",
             shipping_options=[],
         ),
         customer_id,
@@ -520,3 +523,98 @@ async def test_reload_stripe_object_workflow_ignores_upcoming_invoice_preview(
         stripe_customer_id=None,
     )
     assert await db_connection.exec(select(models.StripeObject)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_paid_checkout_fetches_missing_or_partial_items(
+    config, db_connection, user, monkeypatch, partial
+):
+    from unittest.mock import AsyncMock
+
+    import stripe
+
+    from mountaineer_billing import Prepaid
+    from mountaineer_billing.daemons.materialize_subscriptions import (
+        MaterializeSubscriptions,
+    )
+    from mountaineer_billing.daemons.reload_stripe_object import (
+        upsert_stripe_object_snapshot,
+    )
+
+    session, customer = build_checkout_session_payload()
+    session.payment_status = PaymentStatus.paid
+    session.client_reference_id = str(user.id)
+    price = PriceModel(
+        object="price",
+        id="price_pack",
+        active=True,
+        billing_scheme="per_unit",
+        created=1,
+        currency="usd",
+        livemode=False,
+        metadata={},
+        product="prod_pack",
+        type="one_time",
+        unit_amount=1999,
+    )
+    item = dict(
+        id="li_1",
+        object="item",
+        amount_discount=0,
+        amount_subtotal=1999,
+        amount_tax=0,
+        amount_total=1999,
+        currency="usd",
+        price=price.model_dump(mode="json"),
+        quantity=1,
+    )
+    items = {
+        "object": "list",
+        "data": [item],
+        "has_more": True,
+        "url": "/v1/checkout/sessions/cs_test/line_items",
+    }
+    if partial:
+        session = Session.model_validate(
+            {**session.model_dump(mode="json"), "line_items": items}
+        )
+    page = stripe.ListObject.construct_from(items, None)
+    next_page = AsyncMock(
+        return_value=stripe.ListObject.construct_from(
+            {**items, "data": [{**item, "id": "li_2"}], "has_more": False}, None
+        )
+    )
+    monkeypatch.setattr(stripe.ListObject, "list_async", next_page)
+    fetch = AsyncMock(return_value=page)
+    monkeypatch.setattr(stripe.checkout.Session, "list_line_items_async", fetch)
+    await db_connection.insert(
+        [
+            models.ProductPrice(
+                product_id=models.ProductID.ONEOFF_50_ITEMS,
+                price_id=models.PriceID.DEFAULT,
+                frequency=models.PriceBillingInterval.ONETIME,
+                stripe_price_id=price.id,
+            )
+        ]
+    )
+    await upsert_stripe_object_snapshot(
+        object_type="checkout.session",
+        object_payload=session,
+        livemode=False,
+        latest_event_created_at=None,
+        config=config,
+        db_connection=db_connection,
+    )
+    fetch.assert_awaited_once()
+    next_page.assert_awaited_once()
+    for _ in range(2):
+        await MaterializeSubscriptions().run(
+            stripe_customer_id=customer, internal_user_id=user.id
+        )
+        assert (
+            await Prepaid(
+                config, db_connection, user, models.MeteredID.ITEM_GENERATION
+            ).balance()
+            == 100
+        )

@@ -660,7 +660,33 @@ async def upsert_stripe_object_snapshot(
             f"Stripe {object_type} payload contains an invalid api version"
         )
 
-    serialized_payload = object_payload.model_dump(mode="json")
+    # Both webhook events and bulk sync can omit or truncate Checkout items.
+    if object_type == "checkout.session":
+        session = cast(StripeCheckoutSessionPayload, object_payload)
+        if (
+            session
+            and session.mode == "payment"
+            and session.payment_status == "paid"
+            and (not session.line_items or session.line_items.has_more)
+        ):
+            items = await stripe.checkout.Session.list_line_items_async(
+                stripe_id,
+                limit=100,
+                api_key=config.STRIPE_API_KEY,
+                stripe_version=api_version,
+            )
+            payload_data["line_items"] = {
+                "object": "list",
+                "url": items.url,
+                "has_more": False,
+                "data": [
+                    stripe_object_to_dict(item)
+                    async for item in items.auto_paging_iter()
+                ],
+            }
+            if not payload_data["line_items"]["data"]:
+                raise ValueError(f"Paid checkout {stripe_id} has no line items")
+    serialized_payload = payload_data
     charge_payload = (
         cast(StripeChargePayload, serialized_payload)
         if object_type == "charge"

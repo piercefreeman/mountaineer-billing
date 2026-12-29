@@ -25,6 +25,8 @@ Derived billing projections:
   for a customer without having to preserve local row identities.
 
 Local-only usage:
+- Optional ``AutoRefill`` authorizations and ``RefillPayment`` receipts live outside the
+  projections so rebuilding subscriptions never forgets a direct payment.
 - ``MeteredUsage`` remains a local ledger of consumed usage. Purchased state can be
   rebuilt from Stripe, but consumed usage cannot unless it is moved to Stripe or
   another external ledger.
@@ -45,6 +47,7 @@ from iceaxe import (
     TableBase,
     UniqueConstraint,
 )
+from iceaxe.sql_types import ColumnType
 
 from mountaineer_billing.enums import PriceBillingInterval, StripeStatus, SyncStatus
 from mountaineer_billing.products import MeteredIDBase, PriceIDBase, ProductIDBase
@@ -399,3 +402,38 @@ class MeteredUsage(TimestampedMixin, Generic[MeteredIDBaseType], autodetect=Fals
             ]
         )
     ]
+
+
+class AutoRefill(TimestampedMixin, Generic[MeteredIDBaseType], autodetect=False):
+    """One off-session authorization per account and prepaid meter."""
+
+    user_id: UUID
+    metered_id: MeteredIDBaseType
+    product_id: str
+    price_id: str
+    # Snapshot the offer at consent. A catalog update cannot change the charge.
+    amount: int
+    currency: str
+    units: int = Field(explicit_type=ColumnType.BIGINT)
+    threshold: int = Field(explicit_type=ColumnType.BIGINT)
+    setup_session_id: str | None = Field(default=None, unique=True)
+    payment_method_id: str | None = None
+    pending_intent_id: str | None = Field(default=None, unique=True)
+    failed: bool = False
+
+    table_args = [UniqueConstraint(columns=["user_id", "metered_id"])]
+
+    @property
+    def enabled(self) -> bool:
+        return self.payment_method_id is not None
+
+
+class RefillPayment(CreatedAtMixin, Generic[MeteredIDBaseType], autodetect=False):
+    """Units credited by one successful off-session payment."""
+
+    user_id: UUID = Field(index=True)
+    metered_id: MeteredIDBaseType
+    stripe_payment_intent_id: str = Field(unique=True)
+    units: int = Field(explicit_type=ColumnType.BIGINT)
+    amount: int
+    currency: str

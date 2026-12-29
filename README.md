@@ -325,6 +325,94 @@ async def billing_summary(
     }
 ```
 
+### Prepaid credits
+
+Use `Prepaid` for work whose final cost is measured after it runs. The
+balance starts at zero. A paid one-time Checkout purchase grants permanent
+units from the catalog. Subscription quota stays separate. Pick an integer
+unit and convert your costs into those units in the application.
+
+```python
+from mountaineer_billing import Prepaid, ResourceExhausted
+
+credits = Prepaid(config, db_connection, user, MeteredID.ITEM_GENERATION)
+remaining = await credits.balance()
+
+try:
+    async with credits.usage(minimum=1) as debit:
+        items = await generate_items()
+        charged = debit(len(items))
+except ResourceExhausted:
+    # Ask the user to purchase a pack before starting more work.
+    ...
+```
+
+Use a dedicated connection outside any existing transaction. The context
+serializes spending for the same user and meter until the transaction exits.
+An exception rolls back the debit and any other writes on that connection.
+By default, an oversized debit raises `ResourceExhausted`. Set
+`cap_at_balance=True` to accept a partial final charge. Use the returned
+unit count to account for the difference.
+
+Use this API consistently for a prepaid meter. It counts only permanent
+grants, settled refills and usage with `is_perpetual=True`. Before moving an
+existing meter over, reconcile any historical one-time usage recorded as
+variable quota. Rebuilding a customer's Stripe projection preserves local
+grants that have neither a Stripe price ID nor a subscription ID.
+
+#### Optional card refills
+
+Refills are off by default. To support them, add two concrete tables,
+pass them to `BillingModels` as `AUTO_REFILL` and `REFILL_PAYMENT`, and apply
+your application's database migration.
+
+```python
+class AutoRefill(billing_models.AutoRefill[MeteredID], TableBase): ...
+class RefillPayment(billing_models.RefillPayment[MeteredID], TableBase): ...
+```
+
+From an authenticated action, offer the user a one-time licensed product
+with a single entitlement for this meter. Build the consent text on the
+server from the selected price, quantity and threshold. Redirect to the
+returned URL for card setup.
+
+```python
+url = await credits.setup_refill(
+    product_id=ProductID.CREDIT_PACK,
+    price_id=PriceID.DEFAULT,
+    threshold=10,
+    terms=(
+        "Save my card and charge $19.99 for 50 items whenever my balance "
+        "falls below 10 items, including now if already below 10. "
+        "I can turn this off in billing settings."
+    ),
+    success_url="https://example.com/billing?setup={CHECKOUT_SESSION_ID}",
+    cancel_url="https://example.com/billing",
+)
+```
+
+Send `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+`payment_intent.succeeded`, `payment_intent.payment_failed` and
+`payment_intent.canceled` to the existing signed webhook endpoint. Only the
+latest verified setup can enable charges. The threshold is an integer from
+one through the pack quantity. The agreed amount, currency and quantity
+stay fixed until the user disables refills and completes a new setup.
+
+The library checks the balance at activation and after a committed debit.
+A balance strictly below the threshold triggers one pack. A decline or
+required card authentication turns refills off. Use these methods on the
+same `Prepaid` instance in authenticated actions or background jobs.
+
+- `await credits.refill_status()` returns the authorization or `None`.
+  Send only the display fields your UI needs. Keep payment identifiers private.
+- `await credits.disable_refill()` stops future charges and invalidates setup
+  links. A payment already submitted can still settle.
+- `await credits.reconcile_refill()` recovers a pending payment by its saved
+  Stripe ID after an interruption. It can retry confirmation of the same
+  intent while enabled. Run it from a recovery job or an explicit user action.
+- `await credits.check_refill()` checks the current balance again, for example
+  after a temporary Stripe outage. It skips disabled and pending accounts.
+
 ### Gate and bill metered actions
 
 For authenticated actions that consume quota, the normal pattern is:

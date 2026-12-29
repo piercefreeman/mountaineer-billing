@@ -39,23 +39,24 @@ async def stripe_customer_id_for_user(
     if user.stripe_customer_id:
         return user.stripe_customer_id
 
-    # If the user doesn't already have a customer ID assigned, we want to create one
-    stripe_customer = stripe.Customer.create(
-        name=user.full_name or "Guest Customer",
-        email=user.email,
-        metadata={
-            INTERNAL_USER_ID_KEY: str(user.id),
-        },
-        api_key=config.STRIPE_API_KEY,
-    )
-
-    # Update the user record - it will already live within this session since
-    # the dependency injection ensures we use a single common dependency
-    # We need to re-fetch the user into the current session, so we can't accept
-    # a reference to the user object even if the user has one
-    user.stripe_customer_id = stripe_customer.id
-    await db_connection.update([user])
-    return stripe_customer.id
+    # A concurrent first checkout may have linked this account while we waited.
+    async with db_connection.transaction(ensure=True):
+        table = config.BILLING_MODELS.USER
+        [account] = await db_connection.exec(
+            select(table).where(table.id == user.id).for_update()
+        )
+        if not account.stripe_customer_id:
+            customer = await stripe.Customer.create_async(
+                name=account.full_name or "Guest Customer",
+                email=user.email,
+                metadata={INTERNAL_USER_ID_KEY: str(user.id)},
+                api_key=config.STRIPE_API_KEY,
+                idempotency_key=f"billing-customer-{user.id}",
+            )
+            account.stripe_customer_id = customer.id
+            await db_connection.update([account])
+        user.stripe_customer_id = account.stripe_customer_id
+        return account.stripe_customer_id
 
 
 def customer_session_authorization(
