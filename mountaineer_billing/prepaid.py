@@ -156,8 +156,8 @@ class Prepaid:
 
         if price.frequency != PriceBillingInterval.ONETIME:
             raise ValueError("Invalid one-time price for this meter")
-        if price.cost <= 0 or not price.currency.strip():
-            raise ValueError("Expected a positive pack price and currency")
+        if price.cost <= 0:
+            raise ValueError("Expected a positive pack price")
         return price, allocation.quantity
 
     async def checkout(
@@ -201,7 +201,7 @@ class Prepaid:
             metered_id=self.metered_id,
             units=units,
             amount=price.cost,
-            currency=price.currency.lower(),
+            currency=price.currency,
         )
         session = await create_checkout_session(
             self.config,
@@ -298,7 +298,7 @@ class Prepaid:
                         product_id=product_id,
                         price_id=price.id,
                         amount=price.cost,
-                        currency=price.currency.lower(),
+                        currency=price.currency,
                         units=units,
                         threshold=threshold,
                         setup_session_id=session.id,

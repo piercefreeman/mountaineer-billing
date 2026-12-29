@@ -143,6 +143,11 @@ credits" and "one-time credit pack" experiences.
 
 A price describes how money is collected for a product.
 
+`Price.currency` accepts three ASCII letters in any case and defaults to
+`"usd"`. For example, `currency="EUR"` is stored and serialized as `"eur"`.
+The shared `CurrencyCode` type checks the format. Stripe determines which
+currencies your account can use.
+
 The same product can have different prices for different intervals or regions.
 A price may be:
 

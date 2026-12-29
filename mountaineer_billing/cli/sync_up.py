@@ -6,14 +6,19 @@ from typing import Literal, Protocol, runtime_checkable
 
 import stripe
 from iceaxe import DBConnection, column, or_, select
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, model_validator
 
 from mountaineer.logging import LOGGER
 
 from mountaineer_billing.config import BillingConfig
 from mountaineer_billing.enums import PriceBillingInterval
 from mountaineer_billing.models import ProductPrice
-from mountaineer_billing.products import MeteredProduct, Price, ProductBase
+from mountaineer_billing.products import (
+    CurrencyCode,
+    MeteredProduct,
+    Price,
+    ProductBase,
+)
 from mountaineer_billing.stripe.types import StripePricePayload
 
 INTERNAL_ID_KEY = "internal_id"
@@ -108,7 +113,7 @@ class RemotePrice(BaseModel):
     recurring: RecurringDefinition | None = None
 
     unit_amount: int | None
-    currency: str
+    currency: CurrencyCode
     metadata: dict[str, str] = {}
 
     model_config = {
@@ -119,12 +124,6 @@ class RemotePrice(BaseModel):
     @classmethod
     def normalize_stripe_price(cls, value: object) -> object:
         return stripe_resource_to_dict(value)
-
-    @field_validator("currency")
-    def requires_lowercase_currency(cls, value: str) -> str:
-        if value != value.lower():
-            raise ValueError("Currency must be lowercase")
-        return value
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RemotePrice):
@@ -265,7 +264,7 @@ def price_mapping_from_stripe_price(
         and matches_interval
         and price.frequency == frequency
         and price.cost == remote_price.unit_amount
-        and price.currency.lower() == remote_price.currency,
+        and price.currency == remote_price.currency,
     )
 
 
@@ -707,7 +706,7 @@ class BillingSync:
             product=remote_product.id,
             recurring=remote_recurring,
             unit_amount=price.cost,
-            currency=price.currency.lower(),
+            currency=price.currency,
             metadata={
                 INTERNAL_PRODUCT_ID_KEY: str(product.id),
                 INTERNAL_PRICE_ID_KEY: str(price.id),

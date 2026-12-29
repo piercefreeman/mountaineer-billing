@@ -51,7 +51,12 @@ from iceaxe.sql_types import ColumnType
 from pydantic import BaseModel, PositiveInt
 
 from mountaineer_billing.enums import PriceBillingInterval, StripeStatus, SyncStatus
-from mountaineer_billing.products import MeteredIDBase, PriceIDBase, ProductIDBase
+from mountaineer_billing.products import (
+    CurrencyCode,
+    MeteredIDBase,
+    PriceIDBase,
+    ProductIDBase,
+)
 from mountaineer_billing.stripe.types import (
     StripeChargePayload,
     StripeCheckoutSessionPayload,
@@ -202,7 +207,7 @@ class PrepaidTerms(BaseModel, frozen=True):
     metered_id: str
     units: PositiveInt
     amount: PositiveInt
-    currency: str
+    currency: CurrencyCode
 
     def matches_account(
         self, user_id: UUID | str | None, stripe_customer_id: str | None
@@ -470,7 +475,7 @@ class AutoRefill(TimestampedMixin, Generic[MeteredIDBaseType], autodetect=False)
     price_id: str
     # Snapshot the offer at consent. A catalog update cannot change the charge.
     amount: int
-    currency: str
+    currency: CurrencyCode
     units: int = Field(explicit_type=ColumnType.BIGINT)
     threshold: int = Field(explicit_type=ColumnType.BIGINT)
     setup_session_id: str | None = Field(default=None, unique=True)
@@ -515,4 +520,4 @@ class RefillPayment(CreatedAtMixin, Generic[MeteredIDBaseType], autodetect=False
     stripe_payment_intent_id: str = Field(unique=True)
     units: int = Field(explicit_type=ColumnType.BIGINT)
     amount: int
-    currency: str
+    currency: CurrencyCode

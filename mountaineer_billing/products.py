@@ -6,8 +6,9 @@ available to clients. We will sync these to Stripe to generate your products.
 
 from abc import ABC, abstractmethod
 from enum import StrEnum
+from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from mountaineer_billing.enums import PriceBillingInterval, RollupType
 
@@ -88,6 +89,9 @@ class CountDownMeteredAllocation(BaseModel):
     }
 
 
+CurrencyCode = Annotated[str, StringConstraints(strict=True, pattern=r"^[a-z]{3}$")]
+
+
 class Price(BaseModel):
     """
     A static price that costs a certain amount of money at a certain interval.
@@ -100,11 +104,15 @@ class Price(BaseModel):
     # For a regular LicensedProduct, this is the only price that the user will pay.
     # For a MeteredProduct, this is the price for each unit of the metered asset.
     cost: int = 0
-    currency: str = "USD"
+    # Catalog input accepts either case. Stripe and stored amounts use lowercase.
+    currency: Annotated[
+        CurrencyCode, StringConstraints(pattern=r"^[A-Za-z]{3}$", to_lower=True)
+    ] = "usd"
     frequency: PriceBillingInterval
 
     model_config = {
         "extra": "forbid",
+        "validate_assignment": True,
     }
 
 

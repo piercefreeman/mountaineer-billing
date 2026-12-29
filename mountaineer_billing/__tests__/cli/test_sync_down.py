@@ -476,7 +476,9 @@ async def test_sync_down_selects_only_one_active_matching_offer(
     archived.active = False
     stale = build_price(stripe_price_id="price_stale")
     stale.unit_amount = 1999
-    prices = [current, stale, archived]
+    other_currency = build_price(stripe_price_id="price_eur")
+    other_currency.currency = "eur"
+    prices = [current, stale, other_currency, archived]
     if order == "active_last":
         prices.reverse()
     if order == "ambiguous":

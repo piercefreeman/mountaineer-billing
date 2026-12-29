@@ -53,3 +53,25 @@ def test_duplicate_prices_fail_before_sync() -> None:
         models.LicensedProduct(
             id=gold.id, name=gold.name, prices=[*gold.prices, *pack.prices]
         )
+
+
+def test_catalog_currency_uses_stripe_spelling() -> None:
+    price = models.Price(
+        id=models.PriceID.DEFAULT,
+        frequency=models.PriceBillingInterval.MONTH,
+        currency="EuR",
+    )
+    assert price.currency == "eur"
+    assert price.model_dump(mode="json")["currency"] == "eur"
+    price.currency = "USD"
+    assert price.currency == "usd"
+
+
+@pytest.mark.parametrize("currency", ["", "us", "usdd", "u5d", " usd ", "Krw"])
+def test_catalog_rejects_malformed_currency(currency: str) -> None:
+    with pytest.raises(ValueError, match="currency"):
+        models.Price(
+            id=models.PriceID.DEFAULT,
+            frequency=models.PriceBillingInterval.MONTH,
+            currency=currency,
+        )

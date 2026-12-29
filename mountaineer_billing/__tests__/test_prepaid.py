@@ -599,6 +599,7 @@ async def test_opt_in_threshold_and_replay(
         await setup(account, product=models.ProductID.SUBSCRIPTION_GOLD)
     payments.setup.assert_not_awaited()
     assert await setup(account) == "https://example.com/card"
+    assert payments.setup.await_args.kwargs["metadata"]["currency"] == "usd"
     assert not (await refill_status(account)).enabled
     with pytest.raises(HTTPException) as exc:
         await deliver(account, secret=b"wrong")
