@@ -452,6 +452,21 @@ async def test_checkout_payment_and_replay(
     assert grant.prepaid_units == {METER: 50}
 
 
+async def test_prepaid_replay_rejects_another_account(
+    purchase: tuple[Prepaid, dict[str, Any]],
+) -> None:
+    account, session = purchase
+    await deliver(account, obj=session)
+    context = await load_materialization_context(
+        MaterializeSubscriptionsRequest(stripe_customer_id="cus_pack"),
+        account.config,
+        account.db,
+    )
+    context.user_id = uuid4()
+    with pytest.raises(ValueError, match="Prepaid checkout account mismatch"):
+        await build_materialized_subscription_state(context)
+
+
 async def test_paid_checkout_recovers_from_stripe_and_survives_concurrent_delivery(
     purchase: tuple[Prepaid, dict[str, Any]],
     config: models.AppConfig,

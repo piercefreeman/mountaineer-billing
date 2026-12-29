@@ -209,6 +209,29 @@ class LoadMaterializationContextResponse(BaseModel):
     subscriptions: list[StripeSubscriptionPayload] = Field(default_factory=list)
     product_prices: list[ProductPriceReference] = Field(default_factory=list)
 
+    def validated_prepaid_terms(
+        self, session: StripeCheckoutSessionPayload
+    ) -> PrepaidTerms | None:
+        """Only checkouts without saved terms may use the current catalog."""
+        if session is None:
+            return None
+        terms = self.prepaid_terms.get(session.id)
+        if terms is None:
+            return None
+
+        # A replay must match the offer to both the session and the local account.
+        if (
+            terms.user_id != str(self.user_id)
+            or terms.stripe_customer_id != self.stripe_customer_id
+            or nested_stripe_id(session.customer) != terms.stripe_customer_id
+            or session.client_reference_id != terms.user_id
+            or not nested_stripe_id(session.payment_intent)
+            or nested_stripe_id(session.subscription)
+        ):
+            raise ValueError(f"Prepaid checkout account mismatch for {session.id}")
+        validate_prepaid_payment(session, terms)
+        return terms
+
 
 class CheckoutSessionMaterializedRecord(BaseModel):
     stripe_checkout_session_id: str
@@ -580,18 +603,7 @@ async def build_materialized_subscription_state(
     for payload in context.checkout_sessions:
         if payload is None or payload.payment_status != "paid":
             continue
-        terms = context.prepaid_terms.get(payload.id)
-        if terms is not None:
-            if (
-                terms.user_id != str(context.user_id)
-                or terms.stripe_customer_id != context.stripe_customer_id
-                or nested_stripe_id(payload.customer) != terms.stripe_customer_id
-                or payload.client_reference_id != terms.user_id
-                or not nested_stripe_id(payload.payment_intent)
-                or nested_stripe_id(payload.subscription)
-            ):
-                raise ValueError(f"Prepaid checkout account mismatch for {payload.id}")
-            validate_prepaid_payment(payload, terms)
+        terms = context.validated_prepaid_terms(payload)
         if nested_stripe_id(payload.subscription):
             continue
 
