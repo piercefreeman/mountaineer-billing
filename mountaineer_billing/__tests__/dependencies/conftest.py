@@ -6,7 +6,7 @@ from mountaineer_auth import AuthDependencies
 
 
 @pytest.fixture
-def mock_request(user_api: str):
+def mock_request(user_api: str) -> Request:
     """
     In practice, capacity requests will come from the client side
     We need a fake request to pass the user state via API key
