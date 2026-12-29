@@ -292,3 +292,82 @@ async def test_record_metered_usage_failures(
 
     assert await db_connection.exec(select(models.MeteredUsage)) == []
     assert await db_connection.exec(select(models.UsageOperation)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("undated", [False, True])
+async def test_cycle_and_debit_use_only_grants_for_this_meter(
+    user: models.User,
+    config: models.AppConfig,
+    db_connection: DBConnection,
+    undated: bool,
+) -> None:
+    from freezegun import freeze_time
+
+    from mountaineer_billing.dependencies.allocation import get_user_resources
+    from mountaineer_billing.dependencies.usage import get_user_metered_usage_cycle
+
+    meter = models.MeteredID.ITEM_GENERATION
+    other = models.MeteredID.STORAGE
+    silver = models.LicensedProduct(
+        id=models.ProductID.SUBSCRIPTION_SILVER,
+        name="Storage",
+        entitlements=[models.CountDownMeteredAllocation(asset=other, quantity=5)],
+    )
+    cycle = MeteredDefinition(usage_rollup=RollupType.CURRENT_CYCLE)
+    config = config.model_copy(
+        update={
+            "BILLING_PRODUCTS": [*config.BILLING_PRODUCTS, silver],
+            "BILLING_METERED": {meter: cycle, other: cycle},
+        }
+    )
+    now = datetime(2026, 3, 29, tzinfo=UTC)
+    grants = [
+        models.ResourceAccess(
+            user_id=user.id,
+            product_id=models.ProductID.SUBSCRIPTION_GOLD,
+            started_datetime=None if undated else now.replace(day=19),
+        ),
+        models.ResourceAccess(
+            user_id=user.id,
+            product_id=models.ProductID.ONEOFF_50_ITEMS,
+            started_datetime=None,
+            is_perpetual=True,
+        ),
+    ]
+    if not undated:
+        grants.append(
+            models.ResourceAccess(
+                user_id=user.id,
+                product_id=models.ProductID.SUBSCRIPTION_SILVER,
+                started_datetime=now.replace(day=2),
+            )
+        )
+    await db_connection.insert(grants)
+    await db_connection.insert(
+        [
+            models.MeteredUsage(
+                user_id=user.id,
+                metered_id=meter,
+                metered_date=now.date().replace(day=18),
+                metered_usage=20,
+            )
+        ]
+    )
+    with freeze_time(now, real_asyncio=True):
+        resources = await get_user_resources(config, db_connection, user)
+        totals = await get_user_metered_usage_cycle(
+            config, resources, db_connection, user
+        )
+        allocation = get_user_allocation_metered(config, resources)
+        async with asynccontextmanager(record_metered_usage(meter, 1))(
+            user, allocation, config, config
+        ):
+            pass
+        [debit] = await db_connection.exec(
+            select(models.MeteredUsage).where(
+                models.MeteredUsage.metered_date == now.date()
+            )
+        )
+    # An undated renewable grant has no known reset. Count all its usage.
+    assert (totals.get(meter, 0), debit.is_perpetual) == (20 if undated else 0, undated)

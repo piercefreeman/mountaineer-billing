@@ -215,3 +215,18 @@ async def test_checkout_retries_share_a_purchase_key(
     assert key == f"checkout-{user.id}-{purchase}"
     assert retry.args[2]["Idempotency-Key"] == key
     assert separate.args[2]["Idempotency-Key"] != key
+
+
+@pytest.mark.asyncio
+async def test_empty_checkout_is_rejected_before_creating_a_session(
+    config: models.AppConfig,
+    user: models.User,
+    db_connection: DBConnection,
+) -> None:
+    build = BillingDependencies.checkout_builder(db_connection, config, "cus_1", user)
+    with patch("stripe.checkout.Session.create_async") as create:
+        with pytest.raises(ValueError, match="at least one product"):
+            await build(
+                products=[], success_url="https://ok", cancel_url="https://cancel"
+            )
+        create.assert_not_awaited()

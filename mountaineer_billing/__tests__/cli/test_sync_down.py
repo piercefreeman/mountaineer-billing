@@ -19,6 +19,7 @@ from mountaineer_billing.cli.sync_up import (
     INTERNAL_PRICE_ID_KEY,
     INTERNAL_PRODUCT_ID_KEY,
 )
+from mountaineer_billing.dependencies.stripe import stripe_price_id_for_product
 from mountaineer_billing.enums import PriceBillingInterval, SyncStatus
 
 
@@ -58,7 +59,13 @@ def build_price(*, stripe_price_id: str = "price_test") -> stripe.Price:
                 INTERNAL_FREQUENCY_KEY: PriceBillingInterval.MONTH.value,
             },
             "product": "prod_test",
-            "type": "one_time",
+            "type": "recurring",
+            "unit_amount": 2999,
+            "recurring": {
+                "interval": "month",
+                "interval_count": 1,
+                "usage_type": "licensed",
+            },
         },
         key="test_stripe_key",
     )
@@ -233,8 +240,16 @@ async def test_sync_down_updates_existing_rows_without_duplicates(
             models.ProductPrice.price_id == models.PriceID.DEFAULT,
         )
     )
-    assert len(product_prices) == 1
-    assert product_prices[0].stripe_price_id == "price_test"
+    assert {p.stripe_price_id for p in product_prices} == {"price_old", "price_test"}
+    assert (
+        await stripe_price_id_for_product(
+            db_connection,
+            config,
+            models.ProductID.SUBSCRIPTION_GOLD,
+            config.BILLING_PRODUCTS[0].prices[0],
+        )
+        == "price_test"
+    )
 
 
 @pytest.mark.asyncio
@@ -442,3 +457,50 @@ def test_sync_down_command_invokes_batch_driver_with_rich_reporter(
     assert batch_driver.progress_log_interval_seconds == 0.25
     mock_reporter_cls.assert_called_once_with()
     mock_run_with_db.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "order", ["active_first", "active_last", "ambiguous", "archived_only", "missing"]
+)
+async def test_sync_down_selects_only_one_active_matching_offer(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+) -> None:
+    from mountaineer_billing.cli import sync_down
+
+    current = build_price(stripe_price_id="price_current")
+    archived = build_price(stripe_price_id="price_archived")
+    archived.active = False
+    stale = build_price(stripe_price_id="price_stale")
+    stale.unit_amount = 1999
+    prices = [current, stale, archived]
+    if order == "active_last":
+        prices.reverse()
+    if order == "ambiguous":
+        prices.append(build_price(stripe_price_id="price_other"))
+    if order == "archived_only":
+        prices.remove(current)
+    endpoints = tuple(
+        e for e in sync_down.SYNC_DOWN_ENDPOINTS if e.object_type == "price"
+    )
+    monkeypatch.setattr(sync_down, "SYNC_DOWN_ENDPOINTS", endpoints)
+    with patch("stripe.Price.list", return_value=FakeListResponse([*prices])):
+        for _ in range(2):
+            await StripeSyncDown(config).sync_objects(db_connection)
+    if order == "missing":
+        with patch("stripe.Price.list", return_value=FakeListResponse([])):
+            await StripeSyncDown(config).sync_objects(db_connection)
+    product = config.BILLING_PRODUCTS[0]
+    offer = stripe_price_id_for_product(
+        db_connection, config, product.id, product.prices[0]
+    )
+    if order in {"ambiguous", "archived_only", "missing"}:
+        with pytest.raises(ValueError, match="one synced price"):
+            await offer
+    else:
+        assert await offer == "price_current"
+    mappings = await db_connection.exec(select(models.ProductPrice))
+    assert {p.stripe_price_id for p in mappings} == {p.id for p in prices}

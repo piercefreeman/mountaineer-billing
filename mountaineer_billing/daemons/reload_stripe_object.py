@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import warnings
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
 import stripe
@@ -19,7 +19,7 @@ from mountaineer_billing.dependencies.stripe import (
     PREPAID_TERMS_KEY,
 )
 from mountaineer_billing.enums import SyncStatus
-from mountaineer_billing.models import PrepaidTerms
+from mountaineer_billing.models import PrepaidTerms, StripeObject
 from mountaineer_billing.stripe.types import (
     VERSION_DISCRIMINATOR_FIELD,
     StripeChargeAdapter,
@@ -720,6 +720,152 @@ def needs_checkout_line_items(session: StripeCheckoutSessionPayload) -> bool:
     return not items or not items.data or items.has_more
 
 
+async def _complete_items(
+    object_type: str,
+    payload: BaseModel,
+    stripe_id: str,
+    api_version: str | None,
+    config: BillingConfig,
+) -> BaseModel:
+    """Replace a partial embedded list with all pages from the same API version."""
+    if object_type == "checkout.session":
+        session = StripeCheckoutSessionAdapter.validate_python(payload)
+        if not needs_checkout_line_items(session):
+            return payload
+        field = "line_items"
+        page = await stripe.checkout.Session.list_line_items_async(
+            stripe_id,
+            limit=100,
+            api_key=config.STRIPE_API_KEY,
+            stripe_version=api_version,
+        )
+    elif object_type == "subscription":
+        subscription = StripeSubscriptionAdapter.validate_python(payload)
+        if (
+            not subscription
+            or not subscription.items
+            or not subscription.items.has_more
+        ):
+            return payload
+        field = "items"
+        page = await stripe.SubscriptionItem.list_async(
+            subscription=stripe_id,
+            limit=100,
+            api_key=config.STRIPE_API_KEY,
+            stripe_version=api_version,
+        )
+    elif object_type == "invoice":
+        invoice = StripeInvoiceAdapter.validate_python(payload)
+        if not invoice or not invoice.lines or not invoice.lines.has_more:
+            return payload
+        field = "lines"
+        page = await stripe.Invoice.list_lines_async(
+            stripe_id,
+            limit=100,
+            api_key=config.STRIPE_API_KEY,
+            stripe_version=api_version,
+        )
+    else:
+        return payload
+
+    items = [stripe_object_to_dict(item) async for item in page.auto_paging_iter()]
+    if not items:
+        raise ValueError(f"Stripe {object_type} {stripe_id} has no line items")
+    data = payload.model_dump(mode="json")
+    data[field] = {"object": "list", "url": page.url, "has_more": False, "data": items}
+    return type(payload).model_validate(data)
+
+
+async def _resolve_event_tie(
+    previous: StripeObject,
+    payload: BaseModel,
+    config: BillingConfig,
+    api_version: str | None,
+) -> BaseModel:
+    """Stripe event timestamps have second precision. Refetch conflicting snapshots."""
+    if previous.object_type == "subscription":
+        saved = StripeSubscriptionAdapter.validate_python(previous.subscription)
+        if saved == payload:
+            return payload
+        remote = await stripe.Subscription.retrieve_async(
+            previous.stripe_id,
+            api_key=config.STRIPE_API_KEY,
+            stripe_version=api_version,
+        )
+        latest = StripeSubscriptionAdapter.validate_python(
+            stripe_object_to_dict(remote), api_version=api_version
+        )
+    elif previous.object_type == "invoice":
+        stored = StripeInvoiceAdapter.validate_python(previous.invoice)
+        if stored == payload:
+            return payload
+        remote_invoice = await stripe.Invoice.retrieve_async(
+            previous.stripe_id,
+            api_key=config.STRIPE_API_KEY,
+            stripe_version=api_version,
+        )
+        latest = StripeInvoiceAdapter.validate_python(
+            stripe_object_to_dict(remote_invoice), api_version=api_version
+        )
+    else:
+        return payload
+    if (
+        latest is None
+        or latest.id != previous.stripe_id
+        or latest.livemode != previous.livemode
+    ):
+        raise ValueError("Stripe returned a different object during reconciliation")
+    return latest
+
+
+def _accept_checkout(snapshot: StripeObject, previous: StripeObject) -> bool:
+    """Ignore regressions to unpaid and pin the original offer on first receipt."""
+    session = StripeCheckoutSessionAdapter.validate_python(snapshot.checkout_session)
+    if session is None:
+        raise ValueError("Missing checkout session")
+    if previous.checkout_session and session.payment_status != "paid":
+        saved = StripeCheckoutSessionAdapter.validate_python(previous.checkout_session)
+        if saved and saved.payment_status == "paid":
+            return False
+    encoded = (session.metadata or {}).get(PREPAID_TERMS_KEY)
+    terms = PrepaidTerms.model_validate_json(encoded) if encoded is not None else None
+    if previous.prepaid_terms is not None or previous.checkout_session is not None:
+        original = (
+            PrepaidTerms.model_validate(previous.prepaid_terms)
+            if previous.prepaid_terms is not None
+            else None
+        )
+        if terms != original:
+            raise ValueError("Prepaid checkout terms changed")
+    if terms is not None:
+        validate_prepaid_checkout(
+            session,
+            terms,
+            user_id=snapshot.internal_user_id,
+            stripe_customer_id=snapshot.stripe_customer_id,
+        )
+        snapshot.prepaid_terms = terms
+    return True
+
+
+async def _mark_projection_pending(
+    db: DBConnection, config: BillingConfig, customer: str, now: datetime
+) -> None:
+    table = config.BILLING_MODELS.PROJECTION_STATE
+    await db.upsert(
+        [
+            table(
+                stripe_customer_id=customer,
+                projection_status=SyncStatus.PENDING,
+                dirty_since=now,
+                updated_at=now,
+            )
+        ],
+        conflict_fields=(table.stripe_customer_id,),
+        update_fields=(table.projection_status, table.dirty_since, table.updated_at),
+    )
+
+
 async def upsert_stripe_object_snapshot(
     *,
     object_type: str,
@@ -731,137 +877,109 @@ async def upsert_stripe_object_snapshot(
     include_latest_event_created_at: bool = True,
     synced_at: datetime | None = None,
 ) -> PersistedStripeObjectResponse:
-    """Update the local Stripe mirror from a webhook or bulk import.
-
-    Checkout events may arrive more than once or out of order. For each
-    session, preserve the evidence used to rebuild the customer's balance.
-
-    1. Fetch missing items before taking the row lock. An incomplete list
-       cannot establish what the customer paid for.
-    2. Lock the existing session. Ignore an older unpaid completion after
-       a successful payment, or the next rebuild would erase the grant.
-    3. Compare the offer in Stripe metadata with the one saved at checkout.
-       Reject changed or missing terms on an existing prepaid purchase.
-       A fresh import can recover the offer from metadata if no row exists.
-    4. Validate the session before writing it. An unpaid session can be
-       stored while the customer waits. Only the projection worker grants
-       credits, so delivering the event again cannot append a second grant.
-    """
+    """Serialize the freshness decision and mirror write, including first deliveries."""
     now = synced_at or utcnow()
-    payload_data = object_payload.model_dump(mode="json")
-    stripe_id = payload_data.get("id")
+    data = object_payload.model_dump(mode="json")
+    stripe_id = data.get("id")
     if not isinstance(stripe_id, str):
         raise ValueError(f"Stripe {object_type} payload is missing an id")
-
-    api_version = payload_data.get(VERSION_DISCRIMINATOR_FIELD)
+    api_version = data.get(VERSION_DISCRIMINATOR_FIELD)
     if api_version is not None and not isinstance(api_version, str):
         raise ValueError(
             f"Stripe {object_type} payload contains an invalid api version"
         )
 
-    session = None
-    if object_type == "checkout.session":
-        session = cast(StripeCheckoutSessionPayload, object_payload)
-        if needs_checkout_line_items(session):
-            items = await stripe.checkout.Session.list_line_items_async(
-                stripe_id,
-                limit=100,
-                api_key=config.STRIPE_API_KEY,
-                stripe_version=api_version,
-            )
-            payload_data["line_items"] = {
-                "object": "list",
-                "url": items.url,
-                "has_more": False,
-                "data": [
-                    stripe_object_to_dict(item)
-                    async for item in items.auto_paging_iter()
-                ],
-            }
-            if not payload_data["line_items"]["data"]:
-                raise ValueError(f"Paid checkout {stripe_id} has no line items")
-            session = StripeCheckoutSessionAdapter.validate_python(payload_data)
-
-    # The configured model validates the JSON against the selected versioned field.
-    payload_field = OBJECT_TYPE_TO_FIELD.get(object_type, "generic_payload")
-    stripe_customer_id = extract_customer_id(payload_data)
-    stripe_object = config.BILLING_MODELS.STRIPE_OBJECT(
-        stripe_id=stripe_id,
-        object_type=object_type,
-        livemode=bool(payload_data.get("livemode", livemode)),
-        api_version=api_version,
-        **{payload_field: payload_data},
-        stripe_customer_id=stripe_customer_id,
-        internal_user_id=extract_internal_user_id(payload_data),
-        sync_status=SyncStatus.CLEAN,
-        dirty_since=None,
-        latest_event_created_at=latest_event_created_at,
-        last_reconciled_at=now,
-        next_reconcile_at=None,
-        locked_at=None,
-        retry_count=0,
-        last_error=None,
-        remote_created_at=to_datetime(payload_data.get("created")),
-        remote_deleted_at=now if payload_data.get("deleted") else None,
-        updated_at=now,
-    )
+    livemode = bool(data.get("livemode", livemode))
+    customer = extract_customer_id(data)
     result = PersistedStripeObjectResponse(
-        stripe_object_id=stripe_id,
-        object_type=object_type,
-        stripe_customer_id=stripe_customer_id,
+        stripe_object_id=stripe_id, object_type=object_type, stripe_customer_id=customer
     )
     table = config.BILLING_MODELS.STRIPE_OBJECT
+    failure: Exception | None = None
     async with db_connection.transaction(ensure=True):
-        if session is not None:
-            snapshots = await db_connection.exec(
-                select(table)
-                .where(table.stripe_id == stripe_id, table.livemode == session.livemode)
-                .for_update()
-            )
-            previous = snapshots[0] if snapshots else None
-            if (
-                previous
-                and previous.checkout_session
-                and session.payment_status != "paid"
-            ):
-                # A late completion event can predate async_payment_succeeded.
-                saved = StripeCheckoutSessionAdapter.validate_python(
-                    previous.checkout_session
-                )
-                if saved and saved.payment_status == "paid":
-                    return result
-
-            encoded = (session.metadata or {}).get(PREPAID_TERMS_KEY)
-            terms = (
-                PrepaidTerms.model_validate_json(encoded)
-                if encoded is not None
-                else None
-            )
-            if previous:
-                original = (
-                    PrepaidTerms.model_validate(previous.prepaid_terms)
-                    if previous.prepaid_terms is not None
-                    else None
-                )
-                if terms != original:
-                    raise ValueError("Prepaid checkout terms changed")
-            if terms is not None:
-                validate_prepaid_checkout(
-                    session,
-                    terms,
-                    user_id=stripe_object.internal_user_id,
-                    stripe_customer_id=stripe_customer_id,
-                )
-                stripe_object.prepaid_terms = terms
-
+        # A missing row cannot be locked. Claim it first, including on Checkout recovery.
         await db_connection.upsert(
-            [stripe_object],
+            [
+                table(
+                    stripe_id=stripe_id,
+                    object_type=object_type,
+                    livemode=livemode,
+                    stripe_customer_id=customer,
+                    sync_status=SyncStatus.PENDING,
+                )
+            ],
             conflict_fields=(table.stripe_id, table.livemode),
-            update_fields=stripe_object_update_fields(
-                config,
-                include_latest_event_created_at=include_latest_event_created_at,
-            ),
         )
+        [previous] = await db_connection.exec(
+            select(table)
+            .where(table.stripe_id == stripe_id, table.livemode == livemode)
+            .for_update()
+        )
+        last_event = previous.latest_event_created_at
+        # A failed newer event still takes precedence over an older complete replay.
+        newest = previous.dirty_since or last_event
+        if latest_event_created_at and newest and latest_event_created_at < newest:
+            return result
+
+        try:
+            resolved = object_payload
+            if last_event and latest_event_created_at == last_event:
+                resolved = await _resolve_event_tie(
+                    previous, object_payload, config, api_version
+                )
+            resolved = await _complete_items(
+                object_type, resolved, stripe_id, api_version, config
+            )
+            if resolved is not object_payload:
+                data = resolved.model_dump(mode="json")
+            if extract_customer_id(data) != customer:
+                raise ValueError(
+                    f"Stripe customer changed while reconciling {stripe_id}"
+                )
+        except Exception as exc:
+            # Commit a retry marker without replacing the last complete payload.
+            failure = exc
+            previous.sync_status = SyncStatus.PENDING
+            previous.dirty_since = latest_event_created_at or now
+            await db_connection.update([previous])
+        else:
+            if previous.last_reconciled_at:
+                now = max(now, previous.last_reconciled_at + timedelta(microseconds=1))
+            field = OBJECT_TYPE_TO_FIELD.get(object_type, "generic_payload")
+            payload_kwargs: dict[str, Any] = {field: data}
+            snapshot = table(
+                stripe_id=stripe_id,
+                object_type=object_type,
+                livemode=livemode,
+                api_version=api_version,
+                **payload_kwargs,
+                stripe_customer_id=customer,
+                internal_user_id=extract_internal_user_id(data),
+                sync_status=SyncStatus.CLEAN,
+                latest_event_created_at=latest_event_created_at,
+                last_reconciled_at=now,
+                remote_created_at=to_datetime(data.get("created")),
+                remote_deleted_at=now if data.get("deleted") else None,
+                updated_at=now,
+            )
+            if object_type == "checkout.session" and not _accept_checkout(
+                snapshot, previous
+            ):
+                return result
+            fields = stripe_object_update_fields(
+                config, include_latest_event_created_at=include_latest_event_created_at
+            )
+            if snapshot.prepaid_terms and previous.prepaid_terms is None:
+                fields += (table.prepaid_terms,)
+            await db_connection.upsert(
+                [snapshot],
+                conflict_fields=(table.stripe_id, table.livemode),
+                update_fields=fields,
+            )
+        if customer:
+            await _mark_projection_pending(db_connection, config, customer, now)
+    if failure is not None:
+        raise failure
     return result
 
 

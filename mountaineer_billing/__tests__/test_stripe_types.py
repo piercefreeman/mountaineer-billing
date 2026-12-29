@@ -140,3 +140,15 @@ def test_checkout_merchant_of_record_round_trip(
     payload["automatic_tax"]["liability"]["type"] = "unknown"
     with pytest.raises(ValidationError):
         StripeCheckoutSessionAdapter.validate_python(payload, api_version=api_version)
+
+
+@pytest.mark.parametrize("as_model", [False, True])
+def test_explicit_version_must_match_even_after_validation(as_model: bool) -> None:
+    version, payload = _load_checkout_session_payload()
+    model = StripeCheckoutSessionAdapter.validate_python(payload, api_version=version)
+    assert model is not None
+    with pytest.raises(ValueError, match="discriminator"):
+        StripeCheckoutSessionAdapter.validate_python(
+            model if as_model else model.model_dump(mode="json"),
+            api_version="2023-08-16",
+        )

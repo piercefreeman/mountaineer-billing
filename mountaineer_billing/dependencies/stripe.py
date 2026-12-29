@@ -135,6 +135,7 @@ async def stripe_price_id_for_product(
             table.product_id == product_id,
             table.price_id == price.id,
             table.frequency == price.frequency,
+            table.is_current == True,  # noqa: E712
         )
     )
     if len(prices) != 1:
@@ -207,22 +208,11 @@ def checkout_builder(
     ) -> str:
         stripe_price_ids: list[str] = []
 
-        ids_to_products = {
-            (product.id, price.id): (product, price)
-            for product in config.BILLING_PRODUCTS
-            for price in product.prices
-        }
-
+        if not products:
+            raise ValueError("Checkout needs at least one product")
         billing_intervals: set[PriceBillingInterval] = set()
-
         for product_id, price_id in products:
-            if (product_id, price_id) not in ids_to_products:
-                raise ValueError(
-                    f"Product {product_id} and price {price_id} are not defined in the billing configuration"
-                )
-
-            product, price = ids_to_products[(product_id, price_id)]
-
+            product, price = config.offer(product_id, price_id)
             stripe_price_ids.append(
                 await stripe_price_id_for_product(
                     db_connection, config, product.id, price

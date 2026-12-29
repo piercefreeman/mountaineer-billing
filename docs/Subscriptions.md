@@ -22,6 +22,7 @@ PRO = LicensedProduct(
         CountDownMeteredAllocation(
             asset=MeteredID.ITEM_GENERATION,
             quantity=20,  # Included generations per billing cycle
+            trial_quantity=0,  # Reserve this meter for active subscribers
         ),
     ],
     prices=[
@@ -46,6 +47,12 @@ BILLING_METERED: dict[MeteredIDBase, MeteredDefinition] = {
 usage counts toward the limit. A subscriber who used 12 of 20 generations
 has 8 left this cycle and starts the next one with 20. Each generation
 consumes local quota without adding a charge to the invoice.
+
+Set `trial_quantity` separately on each allocation. For a plan with
+`quantity=20`, use `0` for active subscribers only, `3` for a smaller
+trial allowance, or omit it to give trialing subscribers the same 20.
+These values apply per subscribed unit. They do not start a Stripe trial.
+One-time purchases always use `quantity`.
 
 ## Connect Stripe in test mode
 
@@ -173,9 +180,10 @@ after the webhook and worker update the local tables.
 
 ## Show access and remaining quota
 
-This example grants Pro access only when the subscription is active and a
-matching Pro entitlement exists. A past-due customer can still fix their
-payment method in the portal.
+This example checks for a matching entitlement. The Pro plan above has
+one meter, so its zero trial allowance keeps access active-only. Giving
+that meter a trial allowance also enables this route during the trial.
+A past-due customer can still fix their payment method in the portal.
 
 ```python
 def has_pro(
@@ -184,7 +192,7 @@ def has_pro(
 ) -> bool:
     if not plan or not plan.stripe_subscription_id:
         return False
-    if plan.stripe_status != StripeStatus.ACTIVE:
+    if plan.stripe_status not in (StripeStatus.ACTIVE, StripeStatus.TRIALING):
         return False
     return any(
         row.product_id == ProductID.PRO

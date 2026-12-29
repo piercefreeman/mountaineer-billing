@@ -12,7 +12,9 @@ from mountaineer_billing.__tests__ import conf_models as models
 from mountaineer_billing.__tests__.daemons.payloads import (
     API_VERSION,
     build_active_subscription,
+    build_invoice_payload,
     build_one_time_price,
+    build_unpaid_session,
 )
 from mountaineer_billing.daemons.reload_stripe_object import (
     ReloadStripeObject,
@@ -23,7 +25,6 @@ from mountaineer_billing.stripe.v2026_03_25_dahlia.models import (
     ChargeModel,
     CustomerModel,
     Event,
-    InvoiceModel,
     PaymentIntent,
     PriceModel,
     ProductModel,
@@ -62,30 +63,6 @@ def build_charge_payload() -> tuple[ChargeModel, str | None]:
     )
 
 
-def build_checkout_session_payload() -> tuple[Session, str]:
-    customer_id = "cus_checkout"
-    return (
-        Session.model_validate(
-            {
-                "object": "checkout.session",
-                "id": "cs_test",
-                "automatic_tax": {"enabled": False},
-                "created": 1,
-                "custom_fields": [],
-                "custom_text": {},
-                "customer": customer_id,
-                "expires_at": 2,
-                "livemode": False,
-                "mode": "payment",
-                "payment_method_types": ["card"],
-                "payment_status": "unpaid",
-                "shipping_options": [],
-            }
-        ),
-        customer_id,
-    )
-
-
 def build_customer_payload() -> tuple[CustomerModel, str | None]:
     customer_id = "cus_test"
     return (
@@ -95,51 +72,6 @@ def build_customer_payload() -> tuple[CustomerModel, str | None]:
                 "id": customer_id,
                 "created": 1,
                 "livemode": False,
-            }
-        ),
-        customer_id,
-    )
-
-
-def build_invoice_payload() -> tuple[InvoiceModel, str | None]:
-    customer_id = "cus_invoice"
-    return (
-        InvoiceModel.model_validate(
-            {
-                "object": "invoice",
-                "id": "in_test",
-                "amount_due": 100,
-                "amount_overpaid": 0,
-                "amount_paid": 100,
-                "amount_remaining": 0,
-                "amount_shipping": 0,
-                "attempt_count": 1,
-                "attempted": True,
-                "auto_advance": False,
-                "automatic_tax": {"enabled": False},
-                "collection_method": "charge_automatically",
-                "created": 1,
-                "currency": "usd",
-                "customer": customer_id,
-                "default_tax_rates": [],
-                "discounts": [],
-                "issuer": {"type": "self"},
-                "lines": {
-                    "object": "list",
-                    "data": [],
-                    "has_more": False,
-                    "url": "/v1/invoices/in_test/lines",
-                },
-                "livemode": False,
-                "payment_settings": {"payment_method_options": {}},
-                "period_end": 2,
-                "period_start": 1,
-                "post_payment_credit_notes_amount": 0,
-                "pre_payment_credit_notes_amount": 0,
-                "starting_balance": 0,
-                "status_transitions": {},
-                "subtotal": 100,
-                "total": 100,
             }
         ),
         customer_id,
@@ -275,7 +207,7 @@ def build_event_model(
             "checkout.session.completed",
             "checkout.session",
             "checkout_session",
-            build_checkout_session_payload,
+            build_unpaid_session,
         ),
         ("customer.updated", "customer", "customer", build_customer_payload),
         ("invoice.paid", "invoice", "invoice", build_invoice_payload),
@@ -482,7 +414,7 @@ async def test_paid_checkout_fetches_missing_or_partial_items(
         upsert_stripe_object_snapshot,
     )
 
-    session, customer = build_checkout_session_payload()
+    session, customer = build_unpaid_session()
     session.payment_status = PaymentStatus.paid
     session.client_reference_id = str(user.id)
     price = build_one_time_price(
@@ -551,3 +483,5 @@ async def test_paid_checkout_fetches_missing_or_partial_items(
             ).balance()
             == 100
         )
+        payments = await db_connection.exec(select(models.Payment))
+        assert sum(payment.paid_amount for payment in payments) == 3998

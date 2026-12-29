@@ -52,7 +52,10 @@ class LazyAdapter(Generic[ValidatedModel]):
         api_version: str | None = None,
     ) -> ValidatedModel:
         if isinstance(value, BaseModel):
-            if self._is_registered_model_instance(value):
+            if self._is_registered_model_instance(value) and (
+                api_version is None
+                or api_version == self._discriminator_for_model_instance(value)
+            ):
                 return cast(ValidatedModel, value)
             value = value.model_dump(mode="python")
 

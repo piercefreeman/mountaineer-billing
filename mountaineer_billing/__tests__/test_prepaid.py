@@ -3,6 +3,7 @@ import hmac
 import json
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
@@ -209,6 +210,7 @@ def intent(status: str, intent_id: str = "pi_1") -> stripe.PaymentIntent:
             "amount": 1999,
             "currency": "usd",
             "customer": "cus_1",
+            "payment_method": "pm_1",
             "amount_received": 1999 if status == "succeeded" else 0,
             "status": status,
         },
@@ -221,6 +223,7 @@ async def deliver(
     event_type: str = "checkout.session.completed",
     obj: dict[str, object] | None = None,
     secret: bytes = b"secret",
+    event_id: str | None = None,
 ) -> None:
     payload = json.dumps(
         {
@@ -230,7 +233,7 @@ async def deliver(
             "livemode": False,
             "pending_webhooks": 0,
             "type": event_type,
-            "id": f"evt_{event_type}",
+            "id": event_id or f"evt_{event_type}",
             "data": {"object": obj or {"object": "checkout.session", "id": "cs_1"}},
         }
     ).encode()
@@ -430,8 +433,9 @@ async def test_checkout_payment_and_replay(
     fetch = AsyncMock(return_value=items)
     monkeypatch.setattr(stripe.checkout.Session, "list_line_items_async", fetch)
     session = {**paid, "payment_status": "unpaid"}
-    with pytest.raises(stripe.SignatureVerificationError):
+    with pytest.raises(HTTPException) as exc:
         await deliver(account, obj=session, secret=b"wrong")
+    assert exc.value.status_code == 400
     await deliver(account, obj=session)
     assert await account.balance() == 0
     # Pause one worker before it writes its unpaid projection.
@@ -596,8 +600,9 @@ async def test_opt_in_threshold_and_replay(
     payments.setup.assert_not_awaited()
     assert await setup(account) == "https://example.com/card"
     assert not (await refill_status(account)).enabled
-    with pytest.raises(stripe.SignatureVerificationError):
+    with pytest.raises(HTTPException) as exc:
         await deliver(account, secret=b"wrong")
+    assert exc.value.status_code == 400
     session = payments.setup.return_value
     session.setup_intent.customer = "cus_wrong"
     with pytest.raises(ValueError, match="Invalid auto-refill"):
@@ -620,6 +625,7 @@ async def test_opt_in_threshold_and_replay(
     )
     payments.confirm.assert_awaited_once_with(
         "pi_1",
+        payment_method="pm_1",
         off_session=True,
         error_on_requires_action=True,
         idempotency_key="refill-pi_1",
@@ -650,7 +656,12 @@ async def test_pending_payment_and_concurrent_notifications(
     wrong = intent("succeeded")
     wrong.amount_received = 1
     with pytest.raises(ValueError, match="amount"):
-        await deliver(account, "payment_intent.succeeded", wrong.to_dict())
+        await deliver(
+            account,
+            "payment_intent.succeeded",
+            wrong.to_dict(),
+            event_id="evt_bad_amount",
+        )
     await account.disable_refill()
 
     async def notify() -> None:
@@ -879,7 +890,13 @@ async def interrupt_confirmation(account: Prepaid, payments: StripeMocks) -> Non
 
 
 @pytest.mark.parametrize(
-    "override", [{"customer": "cus_wrong"}, {"amount": 2000}, {"currency": "eur"}]
+    "override",
+    [
+        {"customer": "cus_wrong"},
+        {"amount": 2000},
+        {"currency": "eur"},
+        {"payment_method": "pm_other"},
+    ],
 )
 async def test_reconciliation_rejects_changed_payment_before_confirmation(
     account: Prepaid, payments: StripeMocks, override: dict[str, str | int]
@@ -917,3 +934,70 @@ async def test_disable_during_reconciliation_cancels_unconfirmed_payment(
     status = await refill_status(account)
     assert not status.enabled and status.pending_intent_id is None
     assert await account.db.exec(select(models.RefillPayment)) == []
+
+
+@pytest.mark.parametrize("first_paid", [False, True])
+async def test_first_checkout_writers_serialize_before_replacing_a_paid_session(
+    purchase: tuple[Prepaid, dict[str, Any]], config: models.AppConfig, first_paid: bool
+) -> None:
+    account, session = purchase
+    db = account.db
+    await db.exec(delete(models.StripeObject))
+
+    async def write(conn: DBConnection, paid: bool) -> None:
+        payload = Session.model_validate(
+            {**session, "payment_status": "paid" if paid else "unpaid"}
+        )
+        await upsert_stripe_object_snapshot(
+            object_type="checkout.session",
+            object_payload=payload,
+            livemode=False,
+            latest_event_created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            config=account.config,
+            db_connection=conn,
+        )
+
+    async with (
+        new_database_session(config) as other,
+        asyncio.timeout(10),
+        asyncio.TaskGroup() as tasks,
+    ):
+        async with db.transaction():
+            await write(db, first_paid)
+            tasks.create_task(write(other, not first_paid))
+            # Commit only once PostgreSQL confirms the other writer has reached the conflict.
+            while not await db.conn.fetchval(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                other.conn.get_server_pid(),
+            ):
+                await asyncio.sleep(0)
+    await MaterializeSubscriptions().run(stripe_customer_id="cus_pack")
+    assert await account.balance() == 50
+    assert len(await db.exec(select(models.Payment))) == 1
+    [resource] = await db.exec(select(models.ResourceAccess))
+    assert resource.prepaid_units == {METER: 50}
+
+
+async def test_refill_outage_after_committed_debit(
+    account: Prepaid, payments: StripeMocks, user: models.User
+) -> None:
+    await account.db.insert([grant(user)])
+    await setup(account)
+    await deliver(account)
+    key = uuid4()
+    payments.create.side_effect = stripe.APIConnectionError("offline")
+    async with account.usage(operation_id=key) as debit:
+        debit(50)
+    assert await account.balance() == 0
+    assert not (await refill_status(account)).pending_intent_id
+    with pytest.raises(UsageAlreadyRecorded):
+        async with account.usage(operation_id=key):
+            pytest.fail("work repeated")
+    payments.create.assert_awaited_once()
+    payments.create.side_effect = None
+    await account.check_refill()
+    await account.check_refill()
+    payments.confirm.assert_awaited_once()
+    assert await account.balance() == 50
+    assert len(await account.db.exec(select(models.RefillPayment))) == 1
+    assert len(await account.db.exec(select(models.UsageOperation))) == 1

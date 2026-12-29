@@ -98,9 +98,8 @@ async def _remaining_capacity(
         resources = await get_user_resources(config, db, user)
         query = query.where(cycle_usage_filter(config, resources))
     used = dict(await db.exec(query.group_by(usage.is_perpetual)))
-    return CapacityAllocation(
-        variable=max(0, limit.variable - int(used.get(False, 0))),
-        perpetual=max(0, limit.perpetual - int(used.get(True, 0))),
+    return limit.remaining(
+        variable=int(used.get(False, 0)), perpetual=int(used.get(True, 0))
     )
 
 
@@ -138,18 +137,17 @@ def record_metered_usage(
             if operation_id is not None:
                 await claim_usage(config, db_connection, user, metered_id, operation_id)
 
-            # Use remaining renewable quota first. Overages and refunds stay variable.
-            perpetual = 0
+            remaining = limit
             if limit.perpetual and add_value > 0:
                 remaining = await _remaining_capacity(
                     db_connection, config, user, metered_id, limit
                 )
-                perpetual = min(
-                    max(0, add_value - remaining.variable), remaining.perpetual
-                )
-            variable = add_value - perpetual
+            debit = remaining.split_debit(add_value)
             metered_date = datetime.now(UTC).date()
-            for value, is_perpetual in ((variable, False), (perpetual, True)):
+            for value, is_perpetual in (
+                (debit.variable, False),
+                (debit.perpetual, True),
+            ):
                 if value:
                     await metered_atomic_increase(
                         user=user,

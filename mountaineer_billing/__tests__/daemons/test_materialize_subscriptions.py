@@ -92,7 +92,6 @@ async def test_build_materialized_subscription_state_supports_modern_invoice_sha
         checkout_sessions=[],
         invoices=[invoice],
         subscriptions=[],
-        product_prices=[],
     )
 
     state = await build_materialized_subscription_state(context)
@@ -162,7 +161,6 @@ async def test_build_materialized_subscription_state_uses_modern_unit_amount_for
         checkout_sessions=[],
         invoices=[invoice],
         subscriptions=[],
-        product_prices=[],
     )
 
     state = await build_materialized_subscription_state(context)

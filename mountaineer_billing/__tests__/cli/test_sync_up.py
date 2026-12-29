@@ -161,7 +161,9 @@ async def test_calculate_sync_diff_empty_remote(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [False, True])
 async def test_calculate_sync_diff_existing_remote(
+    duplicate: bool,
     config: models.AppConfig,
     db_connection: DBConnection,
 ) -> None:
@@ -216,6 +218,13 @@ async def test_calculate_sync_diff_existing_remote(
         mock_price_list.return_value.auto_paging_iter.return_value = existing_prices
 
         syncer = BillingSync(config=config)
+        if duplicate:
+            copied = existing_prices[0].to_dict()
+            copied["id"] = "price_duplicate"
+            existing_prices.append(stripe.Price.construct_from(copied, None))
+            with pytest.raises(ValueError, match="Multiple Stripe prices"):
+                await syncer.calculate_sync_diff(config.BILLING_PRODUCTS, db_connection)
+            return
         sync_diff = await syncer.calculate_sync_diff(
             products=config.BILLING_PRODUCTS,
             db_connection=db_connection,
@@ -398,8 +407,9 @@ async def test_store_price_mapping_avoids_duplicates(
         currency=price.currency.lower(),
     )
 
-    await syncer._store_price_mapping(product, price, remote_price, db_connection)
-    await syncer._store_price_mapping(product, price, remote_price, db_connection)
+    changes = SyncDiff(prices_to_store_locally=[(product, price, remote_price)])
+    await syncer._apply_sync_changes(changes, db_connection)
+    await syncer._apply_sync_changes(changes, db_connection)
 
     product_query = select(models.ProductPrice).where(
         models.ProductPrice.product_id == product.id,

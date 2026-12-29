@@ -124,8 +124,11 @@ class Prepaid:
             except Exception:
                 LOGGER.exception("Could not complete prepaid refill")
 
-    async def refill_status(self, *, lock: bool = False) -> models.AutoRefill | None:
+    async def refill_status(self) -> models.AutoRefill | None:
         """Read the authorization server-side. Do not expose Stripe IDs to clients."""
+        return await self._refill(lock=False)
+
+    async def _refill(self, *, lock: bool) -> models.AutoRefill | None:
         table = self.config.BILLING_MODELS.AUTO_REFILL
         if table is None:
             return None
@@ -144,17 +147,14 @@ class Prepaid:
         would leave the other meters uncredited. Require a paid one-time
         price so a request to top up cannot start a subscription.
         """
-        product = next(
-            (p for p in self.config.BILLING_PRODUCTS if p.id == product_id), None
-        )
+        product, price = self.config.offer(product_id, price_id)
         if not isinstance(product, LicensedProduct) or len(product.entitlements) != 1:
             raise ValueError("Choose a single-meter credit pack")
         allocation = product.entitlements[0]
         if allocation.asset != self.metered_id or allocation.quantity <= 0:
             raise ValueError("Expected a positive credit allocation for this meter")
 
-        price = next((p for p in product.prices if p.id == price_id), None)
-        if not price or price.frequency != PriceBillingInterval.ONETIME:
+        if price.frequency != PriceBillingInterval.ONETIME:
             raise ValueError("Invalid one-time price for this meter")
         if price.cost <= 0 or not price.currency.strip():
             raise ValueError("Expected a positive pack price and currency")
@@ -266,7 +266,7 @@ class Prepaid:
             await self.db.exec(
                 select(users).where(users.id == self.user.id).for_update()
             )
-            current = await self.refill_status(lock=True)
+            current = await self._refill(lock=True)
             if current and (current.enabled or current.pending_intent_id):
                 raise ValueError("Auto-refill already active or processing")
             session = await stripe.checkout.Session.create_async(
@@ -310,17 +310,15 @@ class Prepaid:
     async def disable_refill(self) -> None:
         """Invalidate outstanding setup links. Already submitted payments may settle."""
         async with self.db.transaction():
-            refill = await self.refill_status(lock=True)
+            refill = await self._refill(lock=True)
             if refill:
-                refill.payment_method_id = None
-                refill.setup_session_id = None
-                refill.failed = False
+                refill.disable()
                 await self.db.update([refill])
 
     async def check_refill(self) -> None:
         """Start at most one new payment below the threshold."""
         async with self.db.transaction():
-            refill = await self.refill_status(lock=True)
+            refill = await self._refill(lock=True)
             if not refill or not refill.enabled or refill.pending_intent_id:
                 return
             if await self.balance() >= refill.threshold:
@@ -341,28 +339,12 @@ class Prepaid:
             await self.db.update([refill])
         await self._confirm(intent)
 
-    def _validate_intent(
-        self, refill: models.AutoRefill, intent: stripe.PaymentIntent
-    ) -> None:
-        """Check a pending refill before confirming it and again at settlement.
-
-        The caller has matched the intent ID. Check the linked customer
-        and the amount and currency agreed to at opt-in. A catalog change
-        must never increase a recurring charge. On mismatch, raise before
-        clearing the pending ID so a retry cannot start a second payment.
-        """
-        customer = self.user.stripe_customer_id
-        if not customer or intent.customer != customer:
-            raise ValueError("Refill payment mismatch for customer")
-        if intent.amount != refill.amount or intent.currency != refill.currency:
-            raise ValueError("Refill payment mismatch")
-
     async def _confirm(self, intent: stripe.PaymentIntent) -> None:
         # The user can disable refills while Stripe creates or retrieves the intent.
         refill = await self.refill_status()
         if not refill or refill.pending_intent_id != intent.id:
             return
-        self._validate_intent(refill, intent)
+        refill.validate_payment(intent, self.user.stripe_customer_id)
         if not refill.enabled:
             canceled = await stripe.PaymentIntent.cancel_async(
                 intent.id, api_key=self.config.STRIPE_API_KEY
@@ -373,6 +355,7 @@ class Prepaid:
             result = await stripe.PaymentIntent.confirm_async(
                 intent.id,
                 api_key=self.config.STRIPE_API_KEY,
+                payment_method=refill.authorized_method(intent),
                 off_session=True,
                 error_on_requires_action=True,
                 idempotency_key=f"refill-{intent.id}",
@@ -399,10 +382,10 @@ class Prepaid:
 
     async def _settle(self, intent: stripe.PaymentIntent) -> None:
         async with self.db.transaction():
-            refill = await self.refill_status(lock=True)
+            refill = await self._refill(lock=True)
             if not refill or refill.pending_intent_id != intent.id:
                 return
-            self._validate_intent(refill, intent)
+            refill.validate_payment(intent, self.user.stripe_customer_id)
             if intent.status == "succeeded":
                 if intent.amount_received != refill.amount:
                     raise ValueError("Incorrect refill amount received")
@@ -425,8 +408,7 @@ class Prepaid:
                 "requires_action",
                 "canceled",
             ):
-                refill.failed = refill.enabled
-                refill.payment_method_id = None
+                refill.disable(failed=refill.enabled)
             else:
                 return
             refill.pending_intent_id = None
@@ -524,7 +506,7 @@ async def handle_refill_event(
     )
     payment_method = _refill_payment_method(session, object_id, user)
     async with db.transaction():
-        current = await account.refill_status(lock=True)
+        current = await account._refill(lock=True)
         if not current or current.setup_session_id != session.id or current.failed:
             return
         if not current.enabled:
