@@ -41,8 +41,20 @@ BILLING_PRODUCTS = [CREDIT_PACK]
 
 ## Prepare the database
 
-For manual purchases only, migrate the standard tables and skip the refill
-routes below. To offer auto-refill, add these two classes to
+For manual purchases, migrate the standard tables. If you're upgrading,
+generate an Iceaxe migration for the new nullable JSON columns
+`StripeObject.prepaid_terms` and `ResourceAccess.prepaid_units`. Apply it
+before starting the updated server and workers. Existing rows can keep
+both fields empty.
+
+Only purchases started with `Prepaid.checkout()` have fixed terms. Older
+checkouts and purchases made through `checkout_builder` still use the catalog.
+Keep old product and meter IDs available. If you previously granted credits
+in a custom webhook, back up the grants and usage, import the historical
+Checkout sessions with `billing-sync down` and reconcile balances before
+switching traffic. Rebuilding a customer replaces Stripe-backed grants.
+
+To offer auto-refill, add these two classes to
 `myapp/models.py` before generating your migration.
 
 ```python
@@ -105,9 +117,10 @@ events for the prepaid flows.
 
 ## Run the billing workflows
 
-The webhook saves the signed event. Waymark workers fetch the Stripe object
-and update local billing tables. A paid pack becomes a permanent
-`ResourceAccess` row. **Never grant credits from a browser redirect.**
+The webhook saves the signed event. Waymark workers fetch any missing line
+items and verify the customer, account, payment, price, currency and quantity.
+A paid pack becomes a permanent `ResourceAccess` row. **Never grant credits
+from a browser redirect.**
 
 If you already run Waymark, import the two workflows in your worker module.
 Otherwise create `myapp/workflows.py`.
@@ -157,7 +170,7 @@ from iceaxe.mountaineer import DatabaseDependencies
 from mountaineer import CoreDependencies
 from mountaineer_auth import AuthDependencies
 from mountaineer_billing import (
-    BillingDependencies, CheckoutBuilder, Prepaid, ResourceExhausted, UsageAlreadyRecorded,
+    Prepaid, ResourceExhausted, StripeError, UsageAlreadyRecorded,
 )
 
 from myapp.config import AppConfig
@@ -201,18 +214,25 @@ worker finish. Buying a pack does not authorize future charges.
 
 ```python
 @router.post("/buy")
-async def buy(
-    purchase_id: UUID,
-    build_checkout: CheckoutBuilder = Depends(BillingDependencies.checkout_builder),
-):
-    url = await build_checkout(
-        operation_id=purchase_id,
-        products=[(CREDIT_PACK.id, price.id)],
-        success_url=RETURN_URL,
-        cancel_url=RETURN_URL,
-    )
+async def buy(account: Account, purchase_id: UUID):
+    try:
+        url = await account.checkout(
+            product_id=CREDIT_PACK.id,
+            price_id=price.id,
+            operation_id=purchase_id,
+            success_url=RETURN_URL,
+            cancel_url=RETURN_URL,
+        )
+    except StripeError as error:
+        raise HTTPException(502, "Could not open Checkout.") from error
     return RedirectResponse(url, status_code=303)
 ```
+
+Checkout accepts one positive-priced, one-time pack for the account's
+meter. The server records the agreed price and units before returning the
+URL. It also saves a copy in Stripe Checkout metadata so a fresh Stripe
+import can recover the pack after a catalog change. Preserve this metadata
+and back up the local mirror. A mismatch with the saved offer stops fulfillment.
 
 ## Charge for work
 

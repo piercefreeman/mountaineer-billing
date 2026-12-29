@@ -48,6 +48,7 @@ from iceaxe import (
     UniqueConstraint,
 )
 from iceaxe.sql_types import ColumnType
+from pydantic import BaseModel, PositiveInt
 
 from mountaineer_billing.enums import PriceBillingInterval, StripeStatus, SyncStatus
 from mountaineer_billing.products import MeteredIDBase, PriceIDBase, ProductIDBase
@@ -175,6 +176,20 @@ class StripeEvent(CreatedAtMixin, autodetect=False):
         )
 
 
+class PrepaidTerms(BaseModel, frozen=True):
+    """The single pack offered to this customer when Checkout was opened."""
+
+    user_id: str
+    stripe_customer_id: str
+    stripe_price_id: str
+    product_id: str
+    price_id: str
+    metered_id: str
+    units: PositiveInt
+    amount: PositiveInt
+    currency: str
+
+
 class StripeObject(TimestampedMixin, autodetect=False):
     """
     Latest canonical local snapshot of a Stripe object.
@@ -198,6 +213,8 @@ class StripeObject(TimestampedMixin, autodetect=False):
         default=None,
         is_json=True,
     )
+    # Written once at checkout creation. Mirror refreshes never replace the offer.
+    prepaid_terms: PrepaidTerms | None = Field(default=None, is_json=True)
     customer: StripeCustomerPayload = Field(default=None, is_json=True)
     invoice: StripeInvoicePayload = Field(default=None, is_json=True)
     payment_intent: StripePaymentIntentPayload = Field(
@@ -343,6 +360,7 @@ class ResourceAccess(TimestampedMixin, Generic[ProductIDType], autodetect=False)
 
     stripe_subscription_id: str | None = None
     is_perpetual: bool = False
+    prepaid_units: dict[str, int] | None = Field(default=None, is_json=True)
 
     # If a subscription ended early, we should prorate their utilization
     prorated_usage: float = 1.0

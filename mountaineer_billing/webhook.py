@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 
 import stripe
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from iceaxe import DBConnection
 from iceaxe.mountaineer import DatabaseDependencies
 from stripe import SignatureVerificationError
@@ -45,6 +45,8 @@ async def stripe_webhook(
     ),
     db_connection: DBConnection = Depends(DatabaseDependencies.get_db_connection),
 ) -> dict[str, str | bool]:
+    if not config.STRIPE_WEBHOOK_SECRET or not config.STRIPE_API_KEY:
+        raise HTTPException(503, "Stripe billing is not configured")
     payload = await request.body()
     signature_header = request.headers.get("stripe-signature", "")
 

@@ -14,8 +14,12 @@ from waymark import Depend, RetryPolicy, Workflow, action, workflow
 from mountaineer.dependencies import CoreDependencies
 
 from mountaineer_billing.config import BillingConfig
-from mountaineer_billing.dependencies.stripe import INTERNAL_USER_ID_KEY
+from mountaineer_billing.dependencies.stripe import (
+    INTERNAL_USER_ID_KEY,
+    PREPAID_TERMS_KEY,
+)
 from mountaineer_billing.enums import SyncStatus
+from mountaineer_billing.models import PrepaidTerms
 from mountaineer_billing.stripe.types import (
     VERSION_DISCRIMINATOR_FIELD,
     StripeChargeAdapter,
@@ -633,6 +637,37 @@ def stripe_object_update_fields(
     )
 
 
+def validate_prepaid_payment(
+    session: StripeCheckoutSessionPayload, terms: PrepaidTerms
+) -> None:
+    """Validate before replacing a snapshot and when replaying the mirror."""
+    if session is None or (
+        session.mode != "payment"
+        or session.status != "complete"
+        or session.payment_status != "paid"
+        or not session.payment_intent
+        or session.subscription
+        or session.currency != terms.currency
+        or session.amount_total != terms.amount
+    ):
+        raise ValueError("Prepaid checkout payment mismatch")
+    items = session.line_items
+    if not items or items.has_more or len(items.data) != 1:
+        raise ValueError("Expected one prepaid pack")
+    item = items.data[0]
+    if (
+        item.quantity != 1
+        or not item.price
+        or item.price.id != terms.stripe_price_id
+        or item.price.unit_amount != terms.amount
+        or item.price.currency != terms.currency
+        or item.currency != terms.currency
+        or item.amount_subtotal != terms.amount
+        or item.amount_total != terms.amount
+    ):
+        raise ValueError("Prepaid pack mismatch")
+
+
 async def upsert_stripe_object_snapshot(
     *,
     object_type: str,
@@ -657,6 +692,7 @@ async def upsert_stripe_object_snapshot(
         )
 
     # Both webhook events and bulk sync can omit or truncate Checkout items.
+    session = None
     if object_type == "checkout.session":
         session = cast(StripeCheckoutSessionPayload, object_payload)
         if (
@@ -686,6 +722,7 @@ async def upsert_stripe_object_snapshot(
             }
             if not payload_data["line_items"]["data"]:
                 raise ValueError(f"Paid checkout {stripe_id} has no line items")
+            session = StripeCheckoutSessionAdapter.validate_python(payload_data)
 
     # The configured model validates the JSON against the selected versioned field.
     payload_field = OBJECT_TYPE_TO_FIELD.get(object_type, "generic_payload")
@@ -710,23 +747,68 @@ async def upsert_stripe_object_snapshot(
         remote_deleted_at=now if payload_data.get("deleted") else None,
         updated_at=now,
     )
-    await db_connection.upsert(
-        [stripe_object],
-        conflict_fields=(
-            config.BILLING_MODELS.STRIPE_OBJECT.stripe_id,
-            config.BILLING_MODELS.STRIPE_OBJECT.livemode,
-        ),
-        update_fields=stripe_object_update_fields(
-            config,
-            include_latest_event_created_at=include_latest_event_created_at,
-        ),
-    )
-
-    return PersistedStripeObjectResponse(
+    result = PersistedStripeObjectResponse(
         stripe_object_id=stripe_id,
         object_type=object_type,
         stripe_customer_id=stripe_customer_id,
     )
+    table = config.BILLING_MODELS.STRIPE_OBJECT
+    async with db_connection.transaction(ensure=True):
+        if session is not None:
+            snapshots = await db_connection.exec(
+                select(table)
+                .where(table.stripe_id == stripe_id, table.livemode == session.livemode)
+                .for_update()
+            )
+            previous = snapshots[0] if snapshots else None
+            if (
+                previous
+                and previous.checkout_session
+                and session.payment_status != "paid"
+            ):
+                # A late completion event can predate async_payment_succeeded.
+                saved = StripeCheckoutSessionAdapter.validate_python(
+                    previous.checkout_session
+                )
+                if saved and saved.payment_status == "paid":
+                    return result
+
+            encoded = (session.metadata or {}).get(PREPAID_TERMS_KEY)
+            terms = (
+                PrepaidTerms.model_validate_json(encoded)
+                if encoded is not None
+                else None
+            )
+            if previous:
+                original = (
+                    PrepaidTerms.model_validate(previous.prepaid_terms)
+                    if previous.prepaid_terms is not None
+                    else None
+                )
+                if terms != original:
+                    raise ValueError("Prepaid checkout terms changed")
+            if terms is not None:
+                if (
+                    session.mode != "payment"
+                    or stripe_customer_id != terms.stripe_customer_id
+                    or session.client_reference_id != terms.user_id
+                    or str(stripe_object.internal_user_id) != terms.user_id
+                ):
+                    raise ValueError("Prepaid checkout account mismatch")
+                if session.payment_status == "paid":
+                    validate_prepaid_payment(session, terms)
+                # A fresh billing-sync down can recover the original offer from Stripe.
+                stripe_object.prepaid_terms = terms
+
+        await db_connection.upsert(
+            [stripe_object],
+            conflict_fields=(table.stripe_id, table.livemode),
+            update_fields=stripe_object_update_fields(
+                config,
+                include_latest_event_created_at=include_latest_event_created_at,
+            ),
+        )
+    return result
 
 
 __all__ = [

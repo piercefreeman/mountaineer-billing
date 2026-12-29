@@ -268,6 +268,11 @@ at zero. Buying a 50-credit pack adds 50 permanent units. Spending 12 leaves
 38, even if the account also has a monthly allowance. The monthly allowance
 stays untouched.
 
+`Prepaid.checkout()` saves the pack's price and units when the customer
+opens Checkout. Once the verified payment arrives, the worker uses the
+saved quantity for that grant on every rebuild. For example, increasing a
+pack from 50 to 75 credits leaves earlier purchases at 50.
+
 `Prepaid.balance()` adds the permanent grants in `ResourceAccess` and the
 settled units in `RefillPayment`, then subtracts permanent `MeteredUsage`.
 The displayed balance has a floor of zero. A pending payment adds nothing.
@@ -347,7 +352,7 @@ Define:
 
 Then wire the product behavior where users will actually feel it:
 
-- use `checkout_builder(...)` to start purchases
+- use `Prepaid.checkout()` for credit packs and `checkout_builder(...)` for subscriptions
 - use `verify_capacity(...)` before expensive actions
 - use `record_metered_usage(...)` when the action succeeds
 - use `Subscription`, `ResourceAccess`, and `Payment` to build account pages

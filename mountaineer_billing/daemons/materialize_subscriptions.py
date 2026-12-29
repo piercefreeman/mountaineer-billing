@@ -13,14 +13,19 @@ from waymark import Depend, RetryPolicy, Workflow, action, workflow
 
 from mountaineer_billing.config import BillingConfig
 from mountaineer_billing.enums import StripeStatus, SyncStatus
-from mountaineer_billing.models import UserBillingMixin
+from mountaineer_billing.models import PrepaidTerms, UserBillingMixin
 from mountaineer_billing.stripe.types import (
     StripeCheckoutSessionPayload,
     StripeInvoicePayload,
     StripeSubscriptionPayload,
 )
 
-from .reload_stripe_object import get_billing_config, to_datetime, utcnow
+from .reload_stripe_object import (
+    get_billing_config,
+    to_datetime,
+    utcnow,
+    validate_prepaid_payment,
+)
 
 
 @runtime_checkable
@@ -198,6 +203,8 @@ class LoadMaterializationContextResponse(BaseModel):
     internal_user_id: UUID | None = None
     user_id: UUID
     checkout_sessions: list[StripeCheckoutSessionPayload] = Field(default_factory=list)
+    prepaid_terms: dict[str, PrepaidTerms] = Field(default_factory=dict)
+    checkout_versions: dict[str, datetime] = Field(default_factory=dict)
     invoices: list[StripeInvoicePayload] = Field(default_factory=list)
     subscriptions: list[StripeSubscriptionPayload] = Field(default_factory=list)
     product_prices: list[ProductPriceReference] = Field(default_factory=list)
@@ -225,6 +232,7 @@ class ResourceAccessMaterializedRecord(BaseModel):
     ended_datetime: datetime | None = None
     stripe_subscription_id: str | None = None
     is_perpetual: bool = False
+    prepaid_units: dict[str, int] | None = None
     prorated_usage: float = 1.0
     stripe_price_id: str | None = None
     stripe_product_id: str | None = None
@@ -246,6 +254,7 @@ class PaymentMaterializedRecord(BaseModel):
 class MaterializedSubscriptionState(BaseModel):
     stripe_customer_id: str
     user_id: UUID
+    checkout_versions: dict[str, datetime] = Field(default_factory=dict)
     checkout_sessions: list[CheckoutSessionMaterializedRecord] = Field(
         default_factory=list
     )
@@ -402,6 +411,17 @@ async def load_materialization_context(
             for stripe_object in stripe_objects
             if stripe_object.checkout_session is not None
         ],
+        prepaid_terms={
+            obj.stripe_id: obj.prepaid_terms
+            for obj in stripe_objects
+            if obj.prepaid_terms is not None
+        },
+        checkout_versions={
+            obj.stripe_id: obj.last_reconciled_at
+            for obj in stripe_objects
+            if obj.object_type == "checkout.session"
+            and obj.last_reconciled_at is not None
+        },
         invoices=[
             stripe_object.invoice
             for stripe_object in stripe_objects
@@ -560,6 +580,18 @@ async def build_materialized_subscription_state(
     for payload in context.checkout_sessions:
         if payload is None or payload.payment_status != "paid":
             continue
+        terms = context.prepaid_terms.get(payload.id)
+        if terms is not None:
+            if (
+                terms.user_id != str(context.user_id)
+                or terms.stripe_customer_id != context.stripe_customer_id
+                or nested_stripe_id(payload.customer) != terms.stripe_customer_id
+                or payload.client_reference_id != terms.user_id
+                or not nested_stripe_id(payload.payment_intent)
+                or nested_stripe_id(payload.subscription)
+            ):
+                raise ValueError(f"Prepaid checkout account mismatch for {payload.id}")
+            validate_prepaid_payment(payload, terms)
         if nested_stripe_id(payload.subscription):
             continue
 
@@ -570,8 +602,8 @@ async def build_materialized_subscription_state(
             if not price_id:
                 continue
 
-            local_price = product_prices_by_stripe_id.get(price_id)
-            if local_price is None:
+            offer = terms or product_prices_by_stripe_id.get(price_id)
+            if offer is None:
                 raise ValueError(f"Local plan not found for stripe price {price_id}")
 
             payment_key = ("checkout", stripe_checkout_session_id, price_id)
@@ -613,10 +645,11 @@ async def build_materialized_subscription_state(
                     started_datetime=to_datetime(payload.created),
                     stripe_subscription_id=None,
                     is_perpetual=True,
+                    prepaid_units={terms.metered_id: terms.units} if terms else None,
                     prorated_usage=float(quantity or 1),
                     stripe_price_id=price_id,
                     stripe_product_id=line_item_product_id(line_item),
-                    product_id=local_price.product_id,
+                    product_id=offer.product_id,
                     user_id=context.user_id,
                 )
             )
@@ -624,6 +657,7 @@ async def build_materialized_subscription_state(
     return MaterializedSubscriptionState(
         stripe_customer_id=context.stripe_customer_id,
         user_id=context.user_id,
+        checkout_versions=context.checkout_versions,
         checkout_sessions=checkout_session_rows,
         subscriptions=subscription_rows,
         resource_access=resource_rows,
@@ -669,6 +703,25 @@ async def persist_materialized_subscription_state(
         if not user.stripe_customer_id:
             user.stripe_customer_id = state.stripe_customer_id
             await db_connection.update([user])
+        # An older workflow can acquire the lock after a newer worker credited a pack.
+        mirror = config.BILLING_MODELS.STRIPE_OBJECT
+        versions = await db_connection.exec(
+            select((mirror.stripe_id, mirror.last_reconciled_at)).where(
+                mirror.stripe_customer_id == state.stripe_customer_id,
+                mirror.object_type == "checkout.session",
+                column(mirror.last_reconciled_at).is_not(None),
+            )
+        )
+        if dict(versions) != state.checkout_versions:
+            context = await load_materialization_context(
+                MaterializeSubscriptionsRequest(
+                    stripe_customer_id=state.stripe_customer_id,
+                    internal_user_id=state.user_id,
+                ),
+                config,
+                db_connection,
+            )
+            state = await build_materialized_subscription_state(context)
         # Rebuild only Stripe projections. Local grants have no Stripe provenance.
         resource = config.BILLING_MODELS.RESOURCE_ACCESS
         await db_connection.exec(

@@ -17,14 +17,19 @@ from mountaineer_billing.dependencies.allocation import (
     get_user_allocation_metered,
     get_user_resources,
 )
-from mountaineer_billing.dependencies.stripe import stripe_customer_id_for_user
-from mountaineer_billing.enums import PriceBillingInterval
+from mountaineer_billing.dependencies.stripe import (
+    create_checkout_session,
+    stripe_customer_id_for_user,
+    stripe_price_id_for_product,
+)
+from mountaineer_billing.enums import PriceBillingInterval, SyncStatus
 from mountaineer_billing.exceptions import ResourceExhausted
 from mountaineer_billing.logging import LOGGER
 from mountaineer_billing.metered import claim_usage, lock_meter, metered_atomic_increase
 from mountaineer_billing.products import (
     LicensedProduct,
     MeteredIDBase,
+    Price,
     PriceIDBase,
     ProductIDBase,
 )
@@ -130,6 +135,94 @@ class Prepaid:
         rows = await self.db.exec(query.for_update() if lock else query)
         return rows[0] if rows else None
 
+    def _credit_pack(
+        self, product_id: ProductIDBase, price_id: PriceIDBase
+    ) -> tuple[Price, int]:
+        product = next(
+            (p for p in self.config.BILLING_PRODUCTS if p.id == product_id), None
+        )
+        if not isinstance(product, LicensedProduct) or len(product.entitlements) != 1:
+            raise ValueError("Choose a single-meter credit pack")
+        allocation = product.entitlements[0]
+        price = next((p for p in product.prices if p.id == price_id), None)
+        if (
+            allocation.asset != self.metered_id
+            or allocation.quantity <= 0
+            or not price
+            or price.frequency != PriceBillingInterval.ONETIME
+            or price.cost <= 0
+            or not price.currency.strip()
+        ):
+            raise ValueError("Invalid one-time price for this meter")
+        return price, allocation.quantity
+
+    async def checkout(
+        self,
+        *,
+        product_id: ProductIDBase,
+        price_id: PriceIDBase,
+        success_url: str,
+        cancel_url: str,
+        operation_id: UUID | None = None,
+    ) -> str:
+        """Open Checkout for one pack. Only a verified payment grants units."""
+        if not self.config.STRIPE_API_KEY or not self.config.STRIPE_WEBHOOK_SECRET:
+            raise ValueError("Prepaid checkout is not configured")
+        if not isinstance(self.user, UserAuthMixin):
+            raise ValueError("Checkout requires an authenticated user")
+        price, units = self._credit_pack(product_id, price_id)
+        stripe_price_id = await stripe_price_id_for_product(
+            self.db, self.config, product_id, price
+        )
+        customer = await stripe_customer_id_for_user(self.user, self.config, self.db)
+        terms = models.PrepaidTerms(
+            user_id=str(self.user.id),
+            stripe_customer_id=customer,
+            stripe_price_id=stripe_price_id,
+            product_id=product_id,
+            price_id=price.id,
+            metered_id=self.metered_id,
+            units=units,
+            amount=price.cost,
+            currency=price.currency.lower(),
+        )
+        session = await create_checkout_session(
+            self.config,
+            self.user,
+            customer,
+            stripe_price_ids=[stripe_price_id],
+            mode="payment",
+            success_url=success_url,
+            cancel_url=cancel_url,
+            operation_id=operation_id,
+            prepaid_terms=terms,
+        )
+        if not session.url:
+            raise ValueError("Missing Stripe Checkout URL")
+        if (
+            session.customer != customer
+            or session.amount_total != terms.amount
+            or session.currency != terms.currency
+        ):
+            raise ValueError("Stripe Checkout does not match the prepaid offer")
+        table = self.config.BILLING_MODELS.STRIPE_OBJECT
+        # An idempotent retry can return a session that has already been paid.
+        await self.db.upsert(
+            [
+                table(
+                    stripe_id=session.id,
+                    object_type="checkout.session",
+                    livemode=session.livemode,
+                    prepaid_terms=terms,
+                    stripe_customer_id=customer,
+                    internal_user_id=self.user.id,
+                    sync_status=SyncStatus.CLEAN,
+                )
+            ],
+            conflict_fields=(table.stripe_id, table.livemode),
+        )
+        return session.url
+
     async def setup_refill(
         self,
         *,
@@ -152,21 +245,8 @@ class Prepaid:
             raise ValueError(
                 "Card setup requires an authenticated user and consent terms"
             )
-        product = next(
-            (p for p in self.config.BILLING_PRODUCTS if p.id == product_id), None
-        )
-        if not isinstance(product, LicensedProduct) or len(product.entitlements) != 1:
-            raise ValueError("Choose a single-meter credit pack")
-        allocation = product.entitlements[0]
-        price = next((p for p in product.prices if p.id == price_id), None)
-        if (
-            allocation.asset != self.metered_id
-            or not price
-            or price.frequency != PriceBillingInterval.ONETIME
-            or price.cost <= 0
-        ):
-            raise ValueError("Invalid one-time price for this meter")
-        if type(threshold) is not int or not 0 < threshold <= allocation.quantity:
+        price, units = self._credit_pack(product_id, price_id)
+        if type(threshold) is not int or not 0 < threshold <= units:
             raise ValueError("Threshold must be between one and the pack quantity")
 
         customer = await stripe_customer_id_for_user(self.user, self.config, self.db)
@@ -190,7 +270,7 @@ class Prepaid:
                     "threshold": str(threshold),
                     "amount": str(price.cost),
                     "currency": price.currency,
-                    "units": str(allocation.quantity),
+                    "units": str(units),
                 },
                 success_url=success_url,
                 cancel_url=cancel_url,
@@ -205,11 +285,11 @@ class Prepaid:
                     table(
                         user_id=self.user.id,
                         metered_id=self.metered_id,
-                        product_id=product.id,
+                        product_id=product_id,
                         price_id=price.id,
                         amount=price.cost,
                         currency=price.currency.lower(),
-                        units=allocation.quantity,
+                        units=units,
                         threshold=threshold,
                         setup_session_id=session.id,
                     )

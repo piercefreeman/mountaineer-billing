@@ -3,13 +3,15 @@ import hmac
 import json
 import time
 from dataclasses import dataclass
+from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+import pytest_asyncio
 import stripe
-from fastapi import Request
-from iceaxe import DBConnection, select
+from fastapi import HTTPException, Request
+from iceaxe import DBConnection, delete, select
 from waymark import RetryPolicy, Workflow, action, workflow
 
 from mountaineer.config import get_config
@@ -22,11 +24,24 @@ from mountaineer_billing import (
     UsageAlreadyRecorded,
 )
 from mountaineer_billing.__tests__ import conf_models as models
+from mountaineer_billing.__tests__.daemons.payloads import (
+    API_VERSION,
+    build_one_time_price,
+)
 from mountaineer_billing.daemons.materialize_subscriptions import (
     MaterializedSubscriptionState,
+    MaterializeSubscriptions,
+    MaterializeSubscriptionsRequest,
+    build_materialized_subscription_state,
+    load_materialization_context,
     persist_materialized_subscription_state,
 )
+from mountaineer_billing.daemons.reload_stripe_object import (
+    upsert_stripe_object_snapshot,
+)
 from mountaineer_billing.dependencies.metered import new_database_session
+from mountaineer_billing.dependencies.stripe import PREPAID_TERMS_KEY
+from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import Session
 from mountaineer_billing.webhook import stripe_webhook
 
 pytestmark = pytest.mark.asyncio
@@ -209,6 +224,10 @@ async def deliver(
     payload = json.dumps(
         {
             "object": "event",
+            "api_version": API_VERSION,
+            "created": 1,
+            "livemode": False,
+            "pending_webhooks": 0,
             "type": event_type,
             "id": f"evt_{event_type}",
             "data": {"object": obj or {"object": "checkout.session", "id": "cs_1"}},
@@ -225,6 +244,284 @@ async def deliver(
         AsyncMock(return_value={"type": "http.request", "body": payload}),
     )
     await stripe_webhook(request, account.config, account.db)
+
+
+async def test_disabled_billing_rejects_empty_signing_secret(
+    config: models.AppConfig, db_connection: DBConnection, user: models.User
+) -> None:
+    account = Prepaid(config, db_connection, user, METER)
+    with pytest.raises(HTTPException) as exc:
+        await deliver(account, secret=b"")
+    assert exc.value.status_code == 503
+    assert await db_connection.exec(select(models.StripeEvent)) == []
+
+
+async def test_checkout_requires_a_synced_pack_for_this_meter(
+    account: Prepaid,
+    payments: StripeMocks,
+) -> None:
+    for product in (models.ProductID.SUBSCRIPTION_GOLD, PACK):
+        with pytest.raises(ValueError, match="one-time price|synced price"):
+            await account.checkout(
+                product_id=product,
+                price_id=models.PriceID.DEFAULT,
+                success_url="https://example.com",
+                cancel_url="https://example.com",
+            )
+    payments.setup.assert_not_awaited()
+    assert account.user.stripe_customer_id is None
+
+
+async def test_checkout_rejects_stale_price_before_redirect(
+    account: Prepaid,
+    payments: StripeMocks,
+) -> None:
+    await account.db.insert(
+        [
+            models.ProductPrice(
+                product_id=PACK,
+                price_id=models.PriceID.DEFAULT,
+                frequency=models.PriceBillingInterval.ONETIME,
+                stripe_price_id="price_stale",
+            )
+        ]
+    )
+    payments.setup.return_value = stripe.checkout.Session.construct_from(
+        {
+            "id": "cs_stale",
+            "customer": "cus_1",
+            "currency": "usd",
+            "amount_total": 999,
+            "url": "https://example.com/pay",
+        },
+        None,
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        await account.checkout(
+            product_id=PACK,
+            price_id=models.PriceID.DEFAULT,
+            success_url="https://example.com",
+            cancel_url="https://example.com",
+        )
+    assert await account.db.exec(select(models.StripeObject)) == []
+
+
+@pytest_asyncio.fixture
+async def purchase(
+    config: models.AppConfig,
+    user: models.User,
+    db_connection: DBConnection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Prepaid, dict[str, Any]]:
+    config = config.model_copy(
+        update={"STRIPE_API_KEY": "sk_test_example", "STRIPE_WEBHOOK_SECRET": "secret"}
+    )
+    account = Prepaid(config, db_connection, user, METER)
+    mapping = models.ProductPrice(
+        product_id=PACK,
+        price_id=models.PriceID.DEFAULT,
+        frequency=models.PriceBillingInterval.ONETIME,
+        stripe_price_id="price_pack",
+    )
+    await db_connection.insert([mapping])
+    customer = AsyncMock(
+        return_value=stripe.Customer.construct_from({"id": "cus_pack"}, None)
+    )
+    create = AsyncMock(
+        return_value=stripe.checkout.Session.construct_from(
+            {
+                "id": "cs_pack",
+                "livemode": False,
+                "url": "https://example.com/pay",
+                "customer": "cus_pack",
+                "currency": "usd",
+                "amount_total": 1999,
+            },
+            None,
+        )
+    )
+    monkeypatch.setattr(stripe.Customer, "create_async", customer)
+    monkeypatch.setattr(stripe.checkout.Session, "create_async", create)
+    operation_id = uuid4()
+    for _ in range(2):
+        url = await account.checkout(
+            product_id=PACK,
+            price_id=models.PriceID.DEFAULT,
+            success_url="https://example.com/success",
+            cancel_url="https://example.com/cancel",
+            operation_id=operation_id,
+        )
+        assert url == "https://example.com/pay"
+    customer.assert_awaited_once()
+    args = create.call_args.kwargs
+    assert args["mode"] == "payment"
+    assert args["customer"] == "cus_pack"
+    assert args["client_reference_id"] == str(user.id)
+    assert args["line_items"] == [{"price": "price_pack", "quantity": 1}]
+    assert args["idempotency_key"] == f"checkout-{user.id}-{operation_id}"
+    assert not args["allow_promotion_codes"]
+    assert await account.balance() == 0
+
+    session: dict[str, Any] = {
+        "object": "checkout.session",
+        "id": "cs_pack",
+        "mode": "payment",
+        "customer": "cus_pack",
+        "client_reference_id": str(user.id),
+        "metadata": args["metadata"],
+        "status": "complete",
+        "payment_status": "paid",
+        "payment_intent": "pi_pack",
+        "amount_total": 1999,
+        "currency": "usd",
+        "automatic_tax": {"enabled": False},
+        "created": 1,
+        "expires_at": 2,
+        "custom_fields": [],
+        "custom_text": {},
+        "livemode": False,
+        "payment_method_types": ["card"],
+        "shipping_options": [],
+    }
+    price = build_one_time_price(
+        price_id="price_pack", product_id="prod_pack", unit_amount=1999
+    )
+    item = {
+        "id": "li_pack",
+        "object": "item",
+        "amount_discount": 0,
+        "amount_subtotal": 1999,
+        "amount_tax": 0,
+        "amount_total": 1999,
+        "currency": "usd",
+        "price": price.model_dump(mode="json"),
+        "quantity": 1,
+    }
+    session["line_items"] = {
+        "object": "list",
+        "data": [item],
+        "has_more": False,
+        "url": "/v1/checkout/sessions/cs_pack/line_items",
+    }
+    return account, session
+
+
+async def test_checkout_payment_and_replay(
+    purchase: tuple[Prepaid, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account, paid = purchase
+    db_connection, config = account.db, account.config
+    [mapping] = await db_connection.exec(select(models.ProductPrice))
+    assert isinstance(mapping, models.ProductPrice)
+    # Change both the live price mapping and the allocation before payment.
+    mapping.stripe_price_id = "price_new"
+    await db_connection.update([mapping])
+    pack = next(product for product in config.BILLING_PRODUCTS if product.id == PACK)
+    assert isinstance(pack, models.LicensedProduct)
+    monkeypatch.setattr(pack.entitlements[0], "quantity", 500)
+    monkeypatch.setattr(pack.prices[0], "cost", 4999)
+    items = stripe.ListObject.construct_from(paid.pop("line_items"), None)
+    fetch = AsyncMock(return_value=items)
+    monkeypatch.setattr(stripe.checkout.Session, "list_line_items_async", fetch)
+    session = {**paid, "payment_status": "unpaid"}
+    with pytest.raises(stripe.SignatureVerificationError):
+        await deliver(account, obj=session, secret=b"wrong")
+    await deliver(account, obj=session)
+    assert await account.balance() == 0
+    # Pause one worker before it writes its unpaid projection.
+    early = await load_materialization_context(
+        MaterializeSubscriptionsRequest(stripe_customer_id="cus_pack"),
+        config,
+        db_connection,
+    )
+    stale_state = await build_materialized_subscription_state(early)
+    await deliver(account, "checkout.session.async_payment_succeeded", paid)
+    fetch.assert_awaited_once()
+    assert await account.balance() == 50
+    await persist_materialized_subscription_state(stale_state, config, db_connection)
+    assert await account.balance() == 50
+    async with account.usage() as debit:
+        debit(7)
+    await deliver(account, "checkout.session.async_payment_succeeded", paid)
+    await deliver(account, obj=session)
+    await MaterializeSubscriptions().run(stripe_customer_id="cus_pack")
+    assert await account.balance() == 43
+    [receipt] = await db_connection.exec(select(models.Payment))
+    assert receipt.paid_amount == 1999
+    [grant] = await db_connection.exec(select(models.ResourceAccess))
+    assert grant.prepaid_units == {METER: 50}
+
+
+async def test_paid_checkout_recovers_from_stripe_and_survives_concurrent_delivery(
+    purchase: tuple[Prepaid, dict[str, Any]],
+    config: models.AppConfig,
+) -> None:
+    account, session = purchase
+    await account.db.exec(delete(models.StripeObject))
+    await account.db.exec(delete(models.ProductPrice))
+
+    async def notify() -> None:
+        async with new_database_session(config) as db:
+            await deliver(Prepaid(account.config, db, account.user, METER), obj=session)
+
+    await asyncio.gather(notify(), notify())
+    assert await account.balance() == 50
+    assert len(await account.db.exec(select(models.Payment))) == 1
+    assert len(await account.db.exec(select(models.ResourceAccess))) == 1
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("customer", "cus_other"),
+        ("client_reference_id", str(uuid4())),
+        ("currency", "eur"),
+        ("amount_total", 1),
+        ("payment_intent", None),
+        ("mode", "setup"),
+        ("status", "open"),
+        ("metadata", {}),
+        ("units", 500),
+        ("price", "price_other"),
+        ("quantity", 2),
+        ("quantity", 0),
+        ("quantity", None),
+        ("item_total", 1),
+        ("extra_item", True),
+    ],
+)
+async def test_checkout_rejects_mismatch_before_replacing_snapshot(
+    purchase: tuple[Prepaid, dict[str, Any]], field: str, value: object
+) -> None:
+    account, session = purchase
+    items = session["line_items"]["data"]
+    if field == "units":
+        metadata = session["metadata"]
+        terms = json.loads(metadata[PREPAID_TERMS_KEY])
+        metadata[PREPAID_TERMS_KEY] = json.dumps({**terms, "units": value})
+    elif field == "extra_item":
+        items.append({**items[0], "id": "li_other"})
+    elif field == "price":
+        items[0]["price"]["id"] = value
+    elif field == "quantity":
+        items[0]["quantity"] = value
+    elif field == "item_total":
+        items[0]["amount_total"] = value
+    else:
+        session[field] = value
+    payload = Session.model_validate(session)
+    with pytest.raises(ValueError, match="[Pp]repaid"):
+        await upsert_stripe_object_snapshot(
+            object_type="checkout.session",
+            object_payload=payload,
+            livemode=False,
+            latest_event_created_at=None,
+            config=account.config,
+            db_connection=account.db,
+        )
+    [snapshot] = await account.db.exec(select(models.StripeObject))
+    assert snapshot.checkout_session is None
+    assert await account.balance() == 0
 
 
 async def setup(
