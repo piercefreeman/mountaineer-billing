@@ -1,4 +1,4 @@
-from typing import Type
+from typing import assert_type
 
 import pytest
 
@@ -27,21 +27,20 @@ class AnotherError(Exception):
 )
 @pytest.mark.asyncio
 async def test_backoff(
-    raised_exception: Type[Exception],
-    handled_exceptions: list[Type[Exception]],
+    raised_exception: type[Exception],
+    handled_exceptions: list[type[Exception]],
     expected_attempts: int,
-):
+) -> None:
     sync_attempts = 0
     async_attempts = 0
 
     @backoff_fn(
         exceptions=tuple(handled_exceptions),
         max_tries=3,
-        start_sleep_time=0.1,
-        factor=2,
-        max_jitter=0.05,
+        start_sleep_time=0,
+        max_jitter=0,
     )
-    def sync_func():
+    def sync_func() -> None:
         nonlocal sync_attempts
         sync_attempts += 1
         raise raised_exception("Failure")
@@ -49,11 +48,10 @@ async def test_backoff(
     @backoff_fn(
         exceptions=tuple(handled_exceptions),
         max_tries=3,
-        start_sleep_time=0.1,
-        factor=2,
-        max_jitter=0.05,
+        start_sleep_time=0,
+        max_jitter=0,
     )
-    async def async_func():
+    async def async_func() -> None:
         nonlocal async_attempts
         async_attempts += 1
         raise raised_exception("Failure")
@@ -65,3 +63,24 @@ async def test_backoff(
     with pytest.raises(raised_exception):
         await async_func()
     assert async_attempts == expected_attempts
+
+
+@pytest.mark.asyncio
+async def test_backoff_preserves_signature_and_result() -> None:
+    @backoff_fn(max_tries=1)
+    def add(value: int, *, delta: int) -> int:
+        return value + delta
+
+    @backoff_fn(max_tries=1)
+    async def add_async(value: int, *, delta: int) -> int:
+        return value + delta
+
+    assert add.__name__ == "add"
+    assert add_async.__name__ == "add_async"
+    assert assert_type(add(2, delta=3), int) == 5
+    assert assert_type(await add_async(2, delta=3), int) == 5
+
+
+def test_backoff_requires_an_attempt() -> None:
+    with pytest.raises(ValueError, match="max_tries"):
+        backoff_fn(max_tries=0)
