@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
-from importlib import import_module
-from typing import Annotated
 from uuid import uuid4
 
 import pytest
 from iceaxe import DBConnection, select
-from pydantic import BaseModel
 
 from mountaineer_billing.__tests__ import conf_models as models
+from mountaineer_billing.__tests__.daemons.payloads import (
+    API_VERSION,
+    build_active_subscription,
+    build_one_time_price,
+)
 from mountaineer_billing.daemons.materialize_subscriptions import (
     LoadMaterializationContextResponse,
     MaterializeSubscriptions,
@@ -21,7 +23,6 @@ from mountaineer_billing.enums import StripeStatus, SyncStatus
 from mountaineer_billing.stripe.v2026_03_25_dahlia.models import (
     InvoiceModel,
     PriceModel,
-    SubscriptionModel,
 )
 from mountaineer_billing.stripe.v2026_03_25_dahlia.models._internal import (
     BillingBillResourceInvoicingLinesParentsInvoiceLineItemParent,
@@ -33,36 +34,6 @@ from mountaineer_billing.stripe.v2026_03_25_dahlia.models._internal import (
     Lines,
 )
 from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import Session
-
-
-def rebuild_versioned_model(model_type: type[BaseModel]) -> type[BaseModel]:
-    model_module = import_module(model_type.__module__)
-    internal_namespace: dict[str, object] = {}
-    module_name = model_module.__name__
-    try:
-        internal_module = import_module(f"{module_name}._internal")
-    except ModuleNotFoundError:
-        package_name, _, _ = module_name.rpartition(".")
-        internal_module = (
-            import_module(f"{package_name}._internal") if package_name else None
-        )
-    if internal_module is not None:
-        internal_namespace = dict(vars(internal_module))
-
-    model_type.model_rebuild(
-        _types_namespace={
-            "Annotated": Annotated,
-            **internal_namespace,
-            **dict(vars(model_module)),
-        },
-        force=True,
-        raise_errors=False,
-    )
-    return model_type
-
-
-for versioned_model in (InvoiceModel, PriceModel, Session, SubscriptionModel):
-    rebuild_versioned_model(versioned_model)
 
 
 @pytest.mark.asyncio
@@ -208,81 +179,50 @@ async def test_materialize_subscriptions_workflow_happy_path(
     user: models.User,
 ) -> None:
     stripe_customer_id = "cus_materialize"
-    price = PriceModel(
-        object="price",
-        id="price_test",
-        active=True,
-        billing_scheme="per_unit",
-        created=1,
-        currency="usd",
-        livemode=False,
-        metadata={},
-        product="prod_test",
-        type="one_time",
-        unit_amount=2999,
+    price = build_one_time_price(
+        price_id="price_test", product_id="prod_test", unit_amount=2999
     )
-    checkout_session = Session(
-        object="checkout.session",
-        id="cs_test",
-        amount_subtotal=2999,
-        amount_total=2999,
-        automatic_tax={"enabled": False},
-        created=1,
-        currency="usd",
-        custom_fields=[],
-        custom_text={},
-        customer=stripe_customer_id,
-        expires_at=2,
-        line_items={
-            "object": "list",
-            "data": [
-                {
-                    "id": "li_checkout_1",
-                    "object": "item",
-                    "amount_discount": 0,
-                    "amount_subtotal": 2999,
-                    "amount_tax": 0,
-                    "amount_total": 2999,
-                    "currency": "usd",
-                    "price": price.model_dump(mode="json"),
-                    "quantity": 1,
-                }
-            ],
-            "has_more": False,
-            "url": "/v1/checkout/sessions/cs_test/line_items",
-        },
-        livemode=False,
-        mode="payment",
-        payment_intent="pi_test",
-        payment_method_types=["card"],
-        payment_status="paid",
-        shipping_options=[],
+    checkout_session = Session.model_validate(
+        {
+            "object": "checkout.session",
+            "id": "cs_test",
+            "amount_subtotal": 2999,
+            "amount_total": 2999,
+            "automatic_tax": {"enabled": False},
+            "created": 1,
+            "currency": "usd",
+            "custom_fields": [],
+            "custom_text": {},
+            "customer": stripe_customer_id,
+            "expires_at": 2,
+            "line_items": {
+                "object": "list",
+                "data": [
+                    {
+                        "id": "li_checkout_1",
+                        "object": "item",
+                        "amount_discount": 0,
+                        "amount_subtotal": 2999,
+                        "amount_tax": 0,
+                        "amount_total": 2999,
+                        "currency": "usd",
+                        "price": price.model_dump(mode="json"),
+                        "quantity": 1,
+                    }
+                ],
+                "has_more": False,
+                "url": "/v1/checkout/sessions/cs_test/line_items",
+            },
+            "livemode": False,
+            "mode": "payment",
+            "payment_intent": "pi_test",
+            "payment_method_types": ["card"],
+            "payment_status": "paid",
+            "shipping_options": [],
+        }
     )
-    subscription = SubscriptionModel(
-        object="subscription",
-        id="sub_test",
-        automatic_tax={"enabled": False},
-        billing_cycle_anchor=1,
-        billing_mode={"type": "flexible"},
-        cancel_at_period_end=False,
-        collection_method="charge_automatically",
-        created=1,
-        currency="usd",
-        customer=stripe_customer_id,
-        discounts=[],
-        invoice_settings={"issuer": {"type": "self"}},
-        items={
-            "object": "list",
-            "data": [],
-            "has_more": False,
-            "url": "/v1/subscription_items?subscription=sub_test",
-        },
-        livemode=False,
-        metadata={},
-        start_date=1,
-        status="active",
-    )
-    now = datetime.now(timezone.utc)
+    subscription = build_active_subscription(customer_id=stripe_customer_id)
+    now = datetime.now(UTC)
 
     await db_connection.insert(
         [
@@ -296,7 +236,7 @@ async def test_materialize_subscriptions_workflow_happy_path(
                 stripe_id="cs_test",
                 object_type="checkout.session",
                 livemode=False,
-                api_version="2026-03-25.dahlia",
+                api_version=API_VERSION,
                 checkout_session=checkout_session.model_dump(mode="json"),
                 stripe_customer_id=stripe_customer_id,
                 internal_user_id=user.id,
@@ -308,7 +248,7 @@ async def test_materialize_subscriptions_workflow_happy_path(
                 stripe_id="sub_test",
                 object_type="subscription",
                 livemode=False,
-                api_version="2026-03-25.dahlia",
+                api_version=API_VERSION,
                 subscription=subscription.model_dump(mode="json"),
                 stripe_customer_id=stripe_customer_id,
                 internal_user_id=user.id,

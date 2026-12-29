@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
@@ -92,26 +92,26 @@ def get_billing_config() -> BillingConfig:
 
 
 def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
-def to_datetime(value: Any) -> datetime | None:
+def to_datetime(value: object) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
         if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc)
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, timezone.utc)
+        return datetime.fromtimestamp(value, UTC)
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value)
         except ValueError:
             return None
         if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
+            return parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
     return None
 
 
@@ -129,12 +129,12 @@ def stripe_object_to_dict(stripe_object: Any) -> dict[str, Any]:
     raise ValueError(f"Cannot serialize stripe object: {stripe_object!r}")
 
 
-def nested_id(value: Any) -> str | None:
+def nested_id(value: object) -> str | None:
     if isinstance(value, str):
         return value
-    if isinstance(value, dict):
-        raw_id = value.get("id")
-        return raw_id if isinstance(raw_id, str) else None
+    match value:
+        case {"id": str(raw_id)}:
+            return raw_id
     return None
 
 
@@ -151,11 +151,7 @@ def extract_customer_id(payload: dict[str, Any]) -> str | None:
         customer_id = payload.get("id")
         return customer_id if isinstance(customer_id, str) else None
 
-    customer_id = nested_id(payload.get("customer"))
-    if customer_id:
-        return customer_id
-
-    return None
+    return nested_id(payload.get("customer"))
 
 
 def extract_internal_user_id(payload: dict[str, Any]) -> UUID | None:
@@ -184,7 +180,7 @@ def extract_internal_user_id(payload: dict[str, Any]) -> UUID | None:
 def should_skip_typed_object_hydration(
     *,
     event_type: str | None,
-    object_type: Any,
+    object_type: object,
     stripe_object_payload: dict[str, Any],
 ) -> bool:
     """
@@ -667,7 +663,11 @@ async def upsert_stripe_object_snapshot(
             session
             and session.mode == "payment"
             and session.payment_status == "paid"
-            and (not session.line_items or session.line_items.has_more)
+            and (
+                not session.line_items
+                or not session.line_items.data
+                or session.line_items.has_more
+            )
         ):
             items = await stripe.checkout.Session.list_line_items_async(
                 stripe_id,
@@ -686,61 +686,16 @@ async def upsert_stripe_object_snapshot(
             }
             if not payload_data["line_items"]["data"]:
                 raise ValueError(f"Paid checkout {stripe_id} has no line items")
-    serialized_payload = payload_data
-    charge_payload = (
-        cast(StripeChargePayload, serialized_payload)
-        if object_type == "charge"
-        else None
-    )
-    checkout_session_payload = (
-        cast(StripeCheckoutSessionPayload, serialized_payload)
-        if object_type == "checkout.session"
-        else None
-    )
-    customer_payload = (
-        cast(StripeCustomerPayload, serialized_payload)
-        if object_type == "customer"
-        else None
-    )
-    invoice_payload = (
-        cast(StripeInvoicePayload, serialized_payload)
-        if object_type == "invoice"
-        else None
-    )
-    payment_intent_payload = (
-        cast(StripePaymentIntentPayload, serialized_payload)
-        if object_type == "payment_intent"
-        else None
-    )
-    price_payload = (
-        cast(StripePricePayload, serialized_payload) if object_type == "price" else None
-    )
-    product_payload = (
-        cast(StripeProductPayload, serialized_payload)
-        if object_type == "product"
-        else None
-    )
-    subscription_payload = (
-        cast(StripeSubscriptionPayload, serialized_payload)
-        if object_type == "subscription"
-        else None
-    )
 
+    # The configured model validates the JSON against the selected versioned field.
+    payload_field = OBJECT_TYPE_TO_FIELD.get(object_type, "generic_payload")
     stripe_customer_id = extract_customer_id(payload_data)
     stripe_object = config.BILLING_MODELS.STRIPE_OBJECT(
         stripe_id=stripe_id,
         object_type=object_type,
         livemode=bool(payload_data.get("livemode", livemode)),
         api_version=api_version,
-        generic_payload=None,
-        charge=charge_payload,
-        checkout_session=checkout_session_payload,
-        customer=customer_payload,
-        invoice=invoice_payload,
-        payment_intent=payment_intent_payload,
-        price=price_payload,
-        product=product_payload,
-        subscription=subscription_payload,
+        **{payload_field: payload_data},
         stripe_customer_id=stripe_customer_id,
         internal_user_id=extract_internal_user_id(payload_data),
         sync_status=SyncStatus.CLEAN,

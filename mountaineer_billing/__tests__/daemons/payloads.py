@@ -7,9 +7,14 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from mountaineer_billing.stripe.v2026_03_25_dahlia.models import (
+    ChargeModel,
     CustomerModel,
+    Event,
+    InvoiceModel,
+    PaymentIntent,
     PriceModel,
     ProductModel,
+    SubscriptionModel,
 )
 from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import Session
 
@@ -51,7 +56,17 @@ def rebuild_versioned_model(model_type: type[BaseModel]) -> type[BaseModel]:
     return model_type
 
 
-for versioned_model in (ProductModel, PriceModel, CustomerModel, Session):
+for versioned_model in (
+    ChargeModel,
+    CustomerModel,
+    Event,
+    InvoiceModel,
+    PaymentIntent,
+    PriceModel,
+    ProductModel,
+    Session,
+    SubscriptionModel,
+):
     rebuild_versioned_model(versioned_model)
 
 
@@ -63,17 +78,19 @@ def build_product_payload(*, product_id: str, name: str) -> dict[str, object]:
     without hand-writing large product dictionaries.
     """
 
-    return ProductModel(
-        object="product",
-        id=product_id,
-        active=True,
-        created=1,
-        images=[],
-        livemode=False,
-        marketing_features=[],
-        metadata={},
-        name=name,
-        updated=2,
+    return ProductModel.model_validate(
+        {
+            "object": "product",
+            "id": product_id,
+            "active": True,
+            "created": 1,
+            "images": [],
+            "livemode": False,
+            "marketing_features": [],
+            "metadata": {},
+            "name": name,
+            "updated": 2,
+        }
     ).model_dump(mode="json")
 
 
@@ -90,23 +107,25 @@ def build_price_payload(
     stored or reloaded alongside a product during webhook processing.
     """
 
-    return PriceModel(
-        object="price",
-        id=price_id,
-        active=True,
-        billing_scheme="per_unit",
-        created=1,
-        currency="usd",
-        livemode=False,
-        metadata={},
-        product=product,
-        recurring={
-            "interval": recurring_interval,
-            "interval_count": 1,
-            "usage_type": "licensed",
-        },
-        type="recurring",
-        unit_amount=unit_amount,
+    return PriceModel.model_validate(
+        {
+            "object": "price",
+            "id": price_id,
+            "active": True,
+            "billing_scheme": "per_unit",
+            "created": 1,
+            "currency": "usd",
+            "livemode": False,
+            "metadata": {},
+            "product": product,
+            "recurring": {
+                "interval": recurring_interval,
+                "interval_count": 1,
+                "usage_type": "licensed",
+            },
+            "type": "recurring",
+            "unit_amount": unit_amount,
+        }
     ).model_dump(mode="json")
 
 
@@ -122,14 +141,16 @@ def build_customer_payload(
     billing models.
     """
 
-    return CustomerModel(
-        object="customer",
-        id=customer_id,
-        created=1,
-        livemode=False,
-        email=f"{user_id}@example.com",
-        metadata={"internal_user_id": str(user_id)},
-        name="Type Benchmark User",
+    return CustomerModel.model_validate(
+        {
+            "object": "customer",
+            "id": customer_id,
+            "created": 1,
+            "livemode": False,
+            "email": f"{user_id}@example.com",
+            "metadata": {"internal_user_id": str(user_id)},
+            "name": "Type Benchmark User",
+        }
     ).model_dump(mode="json")
 
 
@@ -151,26 +172,77 @@ def build_checkout_session_payload(
     subscription references processed by Stripe reload/materialization flows.
     """
 
-    return Session(
-        object="checkout.session",
-        id=session_id,
-        amount_subtotal=price.get("unit_amount"),
-        amount_total=price.get("unit_amount"),
-        automatic_tax={"enabled": False},
-        client_reference_id=client_reference_id,
-        created=1,
-        currency=str(price.get("currency", "usd")),
-        custom_fields=[],
-        custom_text={},
-        customer=customer,
-        customer_email=str(customer.get("email")),
-        expires_at=2,
-        invoice=invoice_id,
-        livemode=False,
-        mode=mode,
-        payment_intent=payment_intent_id,
-        payment_method_types=["card"],
-        payment_status="paid",
-        shipping_options=[],
-        subscription=subscription_id,
+    return Session.model_validate(
+        {
+            "object": "checkout.session",
+            "id": session_id,
+            "amount_subtotal": price.get("unit_amount"),
+            "amount_total": price.get("unit_amount"),
+            "automatic_tax": {"enabled": False},
+            "client_reference_id": client_reference_id,
+            "created": 1,
+            "currency": str(price.get("currency", "usd")),
+            "custom_fields": [],
+            "custom_text": {},
+            "customer": customer,
+            "customer_email": str(customer.get("email")),
+            "expires_at": 2,
+            "invoice": invoice_id,
+            "livemode": False,
+            "mode": mode,
+            "payment_intent": payment_intent_id,
+            "payment_method_types": ["card"],
+            "payment_status": "paid",
+            "shipping_options": [],
+            "subscription": subscription_id,
+        }
     ).model_dump(mode="json")
+
+
+def build_one_time_price(
+    *, price_id: str, product_id: str, unit_amount: int | None = None
+) -> PriceModel:
+    return PriceModel.model_validate(
+        {
+            "object": "price",
+            "id": price_id,
+            "active": True,
+            "billing_scheme": "per_unit",
+            "created": 1,
+            "currency": "usd",
+            "livemode": False,
+            "metadata": {},
+            "product": product_id,
+            "type": "one_time",
+            "unit_amount": unit_amount,
+        }
+    )
+
+
+def build_active_subscription(*, customer_id: str) -> SubscriptionModel:
+    return SubscriptionModel.model_validate(
+        {
+            "object": "subscription",
+            "id": "sub_test",
+            "automatic_tax": {"enabled": False},
+            "billing_cycle_anchor": 1,
+            "billing_mode": {"type": "flexible"},
+            "cancel_at_period_end": False,
+            "collection_method": "charge_automatically",
+            "created": 1,
+            "currency": "usd",
+            "customer": customer_id,
+            "discounts": [],
+            "invoice_settings": {"issuer": {"type": "self"}},
+            "items": {
+                "object": "list",
+                "data": [],
+                "has_more": False,
+                "url": "/v1/subscription_items?subscription=sub_test",
+            },
+            "livemode": False,
+            "metadata": {},
+            "start_date": 1,
+            "status": "active",
+        }
+    )
