@@ -2,9 +2,10 @@
 
 This plugin provides common support for webapps that need to charge for services.
 
-For a complete example, follow [Set up prepaid credits](docs/Prepaid.md).
-It covers buying a pack, charging per item, handling an empty balance and
-letting users opt into automatic refills.
+- [Set up monthly subscriptions](docs/Subscriptions.md) with a recurring
+  price, included usage and a customer portal for managing the plan.
+- [Set up prepaid credits](docs/Prepaid.md) with one-time packs,
+  per-item charges and optional automatic refills.
 
 ## Getting Started
 
@@ -273,7 +274,8 @@ The usual flow looks like this:
 4. Gate metered actions with `verify_capacity(...)`.
 5. Record successful usage with `record_metered_usage(...)`.
 
-Here are some examples of common validations you'll want to run after the user has started their subscription.
+For a complete [subscription example](docs/Subscriptions.md), follow a
+customer from Checkout through renewal and cancellation.
 
 ### Start the checkout flow
 

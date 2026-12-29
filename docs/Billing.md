@@ -237,6 +237,18 @@ the billing model:
 - users expect paid top-ups to act like overflow protection, not to disappear
   while their plan quota is still sitting unused
 
+## Monthly subscriptions
+
+In the [subscription walkthrough](Subscriptions.md), Pro costs $29.99 per
+month and includes 20 generations. The price interval tells Stripe when to
+bill. The meter's `CURRENT_CYCLE` setting counts usage for the current cycle,
+so the next month starts with 20 generations regardless of how many went
+unused.
+
+The app checks both the subscription status and the matching Pro entitlement
+before allowing generation. Customers can still reach the billing portal to
+update a payment method when their subscription is past due.
+
 ## Prepaid credits
 
 If an action should spend only purchased credits, use
