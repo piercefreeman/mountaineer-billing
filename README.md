@@ -195,7 +195,7 @@ billing-sync up --config myapp.config:AppConfig
 # Mirror supported Stripe objects back into the local StripeObject table
 billing-sync down --config myapp.config:AppConfig
 
-# Rebuild local billing projections for all users with a Stripe customer id
+# Queue projection rebuilds for all users with a Stripe customer ID
 stripe-sync materialize --config myapp.config:AppConfig
 ```
 
@@ -210,6 +210,22 @@ billing-sync up
 billing-sync down
 stripe-sync materialize
 ```
+
+### Queue subscription rebuilds
+
+`stripe-sync materialize` submits one Waymark workflow per linked user.
+It keeps up to eight submissions in flight. A live counter shows attempted
+submissions and estimates the time left to queue them. Redirected stderr
+gets periodic lines instead of a spinner.
+
+```text
+✓ Queued 1,204 workflows in 12s
+```
+
+The command returns after Waymark acknowledges the submissions. Workers
+finish the rebuilds independently. A failed submission prints a warning
+with the affected user and customer IDs. The remaining users still get
+queued, and the final line shows how many submissions failed.
 
 ## Integration Runner
 

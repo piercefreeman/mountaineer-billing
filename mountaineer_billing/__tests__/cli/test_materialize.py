@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
+from io import StringIO
 from unittest.mock import AsyncMock, Mock, call, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from click.testing import CliRunner
 from iceaxe import DBConnection
+from rich.console import Console
+from waymark import bridge
 
 from mountaineer_billing.__tests__ import conf_models as models
 from mountaineer_billing.cli.main import stripe_sync
-from mountaineer_billing.cli.materialize import StripeSyncMaterialize
+from mountaineer_billing.cli.materialize import (
+    MAX_PENDING_SUBMISSIONS,
+    StripeSyncMaterialize,
+)
 
 
 @pytest.mark.asyncio
@@ -100,39 +107,135 @@ async def test_materialize_users_continues_after_workflow_failure(
     assert summary.users_failed == 1
 
 
-def test_stripe_sync_materialize_command_invokes_batch_driver(
+@pytest.mark.asyncio
+async def test_submissions_overlap_and_wait_only_for_waymark_acceptance(
+    config: models.AppConfig,
+    db_connection: DBConnection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    users = [
+        models.User(
+            email=f"u{i}@example.com",
+            hashed_password="test",
+            stripe_customer_id=f"cus_{i}",
+        )
+        for i in range(MAX_PENDING_SUBMISSIONS + 2)
+    ]
+    await db_connection.insert(users)
+    # Waymark normally executes workflows inline under pytest, even with _blocking=False.
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("WAYMARK_SKIP_WAIT_FOR_INSTANCE", raising=False)
+    pending = 0
+    peak = 0
+    submitted: list[bytes] = []
+
+    async def accept(payload: bytes) -> bridge.RunInstanceResult:
+        nonlocal pending, peak
+        submitted.append(payload)
+        pending += 1
+        peak = max(peak, pending)
+        await asyncio.sleep(0)
+        pending -= 1
+        return bridge.RunInstanceResult("version", str(uuid4()))
+
+    monkeypatch.setattr(bridge, "run_instance", accept)
+    with patch.object(bridge, "wait_for_instance") as wait:
+        summary = await StripeSyncMaterialize(config).materialize_users(db_connection)
+
+    wait.assert_not_awaited()
+    assert peak == MAX_PENDING_SUBMISSIONS
+    assert pending == 0
+    assert len(submitted) == len(set(submitted)) == len(users)
+    assert summary.users_enqueued == len(users)
+    assert summary.users_failed == 0
+
+
+@pytest.mark.asyncio
+async def test_materialize_live_progress_estimates_submission_time(
     config: models.AppConfig,
 ) -> None:
-    fake_db_connection = object()
-    batch_driver = Mock()
-    batch_driver.materialize_users = AsyncMock(return_value=None)
+    db = Mock(spec=DBConnection)
+    db.exec = AsyncMock(return_value=[(uuid4(), f"cus_{i}") for i in range(3)])
+    console = Console(file=StringIO(), force_terminal=True, force_interactive=True)
+    now = 0
 
-    async def mock_run_with_db_connection(
-        *, config: models.AppConfig, handler: Callable[[object], Awaitable[None]]
+    async def enqueue(**kwargs: object) -> None:
+        nonlocal now
+        now += 3
+
+    with (
+        patch("mountaineer_billing.cli.materialize.monotonic", side_effect=lambda: now),
+        patch(
+            "mountaineer_billing.cli.materialize.MaterializeSubscriptions.run",
+            side_effect=enqueue,
+        ),
+        patch.object(console, "status") as spinner,
+    ):
+        await StripeSyncMaterialize(config, console=console).materialize_users(db)
+
+    updates = spinner.return_value.__enter__.return_value.update.call_args_list
+    assert [str(update.args[0]) for update in updates] == [
+        "Queueing workflows  0/3",
+        "Queueing workflows  1/3 · ~6s left",
+        "Queueing workflows  2/3 · ~3s left",
+        "Queueing workflows  3/3",
+    ]
+
+
+@pytest.mark.parametrize(
+    "customers, expected",
+    [
+        ([], "✓ Queued 0 workflows"),
+        (["cus_ok"], "✓ Queued 1 workflow"),
+        (["cus_fail", "cus_ok"], "! Queued 1 workflow"),
+    ],
+)
+def test_materialize_cli_reports_submissions_on_stderr(
+    config: models.AppConfig,
+    customers: list[str],
+    expected: str,
+) -> None:
+    db = Mock(spec=DBConnection)
+    db.exec = AsyncMock(return_value=[(uuid4(), customer) for customer in customers])
+
+    async def with_db(
+        *, config: models.AppConfig, handler: Callable[[DBConnection], Awaitable[None]]
     ) -> None:
-        return await handler(fake_db_connection)
+        await handler(db)
+
+    async def enqueue(
+        *,
+        stripe_customer_id: str,
+        internal_user_id: UUID,
+        _blocking: bool,
+    ) -> None:
+        if stripe_customer_id == "cus_fail":
+            raise RuntimeError("[red]offline[/red]")
 
     with (
         patch(
-            "mountaineer_billing.cli.main.load_sync_config",
-            return_value=config,
-        ) as mock_load_config,
+            "mountaineer_billing.cli.main.load_sync_config", return_value=config
+        ) as load,
         patch(
-            "mountaineer_billing.cli.main.run_with_db_connection",
-            new=AsyncMock(side_effect=mock_run_with_db_connection),
-        ) as mock_run_with_db,
+            "mountaineer_billing.cli.main.run_with_db_connection", side_effect=with_db
+        ),
         patch(
-            "mountaineer_billing.cli.main.StripeSyncMaterialize",
-            return_value=batch_driver,
-        ) as mock_batch_driver,
+            "mountaineer_billing.cli.materialize.MaterializeSubscriptions.run",
+            side_effect=enqueue,
+        ) as submit,
     ):
         result = CliRunner().invoke(
             stripe_sync,
             ["materialize", "--config", "example.config:AppConfig"],
         )
 
-    assert result.exit_code == 0
-    mock_load_config.assert_called_once_with("example.config:AppConfig")
-    mock_batch_driver.assert_called_once_with(config=config)
-    batch_driver.materialize_users.assert_awaited_once_with(fake_db_connection)
-    mock_run_with_db.assert_awaited_once()
+    assert result.exit_code == 0, result.exception
+    load.assert_called_once_with("example.config:AppConfig")
+    assert result.stdout == ""
+    assert expected in result.stderr and "\x1b" not in result.stderr
+    assert submit.await_count == len(customers)
+    assert all(call.kwargs["_blocking"] is False for call in submit.await_args_list)
+    if "cus_fail" in customers:
+        assert "[red]offline[/red]" in result.stderr
+        assert "1 failed" in result.stderr
+        assert "✓" not in result.stderr
