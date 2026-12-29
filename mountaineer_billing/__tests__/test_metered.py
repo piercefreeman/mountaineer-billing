@@ -28,11 +28,11 @@ async def test_metered_atomic_increment(
     metered_date: date,
     current_value: int | None,
     new_value: int,
-    expected_value: int | Exception,
+    expected_value: int,
     db_connection: DBConnection,
     user: models.User,
     config: models.AppConfig,
-):
+) -> None:
     if current_value is not None:
         metered_record = models.MeteredUsage(
             metered_id=metered_id,

@@ -21,7 +21,7 @@ from mountaineer_billing.dependencies.stripe import stripe_customer_id_for_user
 from mountaineer_billing.enums import PriceBillingInterval
 from mountaineer_billing.exceptions import ResourceExhausted
 from mountaineer_billing.logging import LOGGER
-from mountaineer_billing.metered import claim_usage, metered_atomic_increase
+from mountaineer_billing.metered import claim_usage, lock_meter, metered_atomic_increase
 from mountaineer_billing.products import (
     LicensedProduct,
     MeteredIDBase,
@@ -78,10 +78,7 @@ class Prepaid:
         if type(minimum) is not int or minimum <= 0:
             raise ValueError("minimum must be a positive integer")
         async with self.db.transaction():
-            await self.db.conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                f"prepaid:{self.user.id}:{self.metered_id}",
-            )
+            await lock_meter(self.db, self.user, self.metered_id)
             if operation_id is not None:
                 await claim_usage(
                     self.config, self.db, self.user, self.metered_id, operation_id
@@ -258,7 +255,29 @@ class Prepaid:
             await self.db.update([refill])
         await self._confirm(intent)
 
+    def _validate_intent(
+        self, refill: models.AutoRefill, intent: stripe.PaymentIntent
+    ) -> None:
+        if (
+            not self.user.stripe_customer_id
+            or intent.customer != self.user.stripe_customer_id
+            or intent.amount != refill.amount
+            or intent.currency != refill.currency
+        ):
+            raise ValueError("Refill payment mismatch")
+
     async def _confirm(self, intent: stripe.PaymentIntent) -> None:
+        # The user can disable refills while Stripe creates or retrieves the intent.
+        refill = await self.refill_status()
+        if not refill or refill.pending_intent_id != intent.id:
+            return
+        self._validate_intent(refill, intent)
+        if not refill.enabled:
+            canceled = await stripe.PaymentIntent.cancel_async(
+                intent.id, api_key=self.config.STRIPE_API_KEY
+            )
+            await self._settle(canceled)
+            return
         try:
             result = await stripe.PaymentIntent.confirm_async(
                 intent.id,
@@ -283,26 +302,16 @@ class Prepaid:
             refill.pending_intent_id, api_key=self.config.STRIPE_API_KEY
         )
         if intent.status == "requires_confirmation":
-            if refill.enabled:
-                await self._confirm(intent)
-                return
-            intent = await stripe.PaymentIntent.cancel_async(
-                intent.id, api_key=self.config.STRIPE_API_KEY
-            )
-        await self._settle(intent)
+            await self._confirm(intent)
+        else:
+            await self._settle(intent)
 
     async def _settle(self, intent: stripe.PaymentIntent) -> None:
         async with self.db.transaction():
             refill = await self.refill_status(lock=True)
             if not refill or refill.pending_intent_id != intent.id:
                 return
-            if (
-                not self.user.stripe_customer_id
-                or intent.customer != self.user.stripe_customer_id
-                or intent.amount != refill.amount
-                or intent.currency != refill.currency
-            ):
-                raise ValueError("Refill payment mismatch")
+            self._validate_intent(refill, intent)
             if intent.status == "succeeded":
                 if intent.amount_received != refill.amount:
                     raise ValueError("Incorrect refill amount received")

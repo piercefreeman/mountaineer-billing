@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from uuid import UUID, uuid4
 
 from iceaxe import DBConnection
@@ -6,9 +6,17 @@ from iceaxe import DBConnection
 from mountaineer_billing import models
 from mountaineer_billing.config import BillingConfig
 from mountaineer_billing.exceptions import UsageAlreadyRecorded
-from mountaineer_billing.products import (
-    MeteredIDBase,
-)
+from mountaineer_billing.products import MeteredIDBase
+
+
+async def lock_meter(
+    db: DBConnection, user: models.UserBillingMixin, meter: MeteredIDBase
+) -> None:
+    """Serialize the balance read and debit in the caller's transaction."""
+    await db.conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        f"prepaid:{user.id}:{meter}",
+    )
 
 
 async def claim_usage(
@@ -41,14 +49,16 @@ async def metered_atomic_increase(
     db_connection: DBConnection,
     config: BillingConfig,
 ) -> int:
-    updated_metered_usage = await db_connection.conn.fetch(
+    table = config.BILLING_MODELS.METERED_USAGE.get_table_name()
+    now = datetime.now(UTC)
+    updated_metered_usage = await db_connection.conn.fetchval(
         f"""
-        INSERT INTO "{config.BILLING_MODELS.METERED_USAGE.get_table_name()}"
+        INSERT INTO "{table}"
         (id, metered_id, metered_date, is_perpetual, user_id, metered_usage, synced_usage, created_at, updated_at)
         VALUES
-        ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ($1, $2, $3, $4, $5, $6, $7, $8, $8)
         ON CONFLICT (metered_id, metered_date, is_perpetual, user_id)
-        DO UPDATE SET metered_usage = "{config.BILLING_MODELS.METERED_USAGE.get_table_name()}"."metered_usage" + $6
+        DO UPDATE SET metered_usage = "{table}"."metered_usage" + $6
         RETURNING metered_usage
         """,
         uuid4(),
@@ -58,8 +68,7 @@ async def metered_atomic_increase(
         user.id,
         value,
         0,
-        datetime.now(timezone.utc),
-        datetime.now(timezone.utc),
+        now,
     )
 
-    return int(updated_metered_usage[0]["metered_usage"])
+    return int(updated_metered_usage)
