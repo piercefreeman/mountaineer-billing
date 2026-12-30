@@ -489,7 +489,7 @@ async def test_single_price_sync_preserves_the_original_offer(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interactive", [False, True])
-async def test_sync_continues_past_missing_ids_and_failed_workflows(
+async def test_sync_counts_distinct_customers_and_continues_after_queue_failure(
     config: models.AppConfig,
     db_connection: DBConnection,
     interactive: bool,
@@ -501,9 +501,9 @@ async def test_sync_continues_past_missing_ids_and_failed_workflows(
         e for e in sync_down.SYNC_DOWN_ENDPOINTS if e.object_type == "customer"
     )
     monkeypatch.setattr(sync_down, "SYNC_DOWN_ENDPOINTS", (customers,))
-    batch = FakeListResponse(
-        [{}, build_customer(customer_id="cus_a"), build_customer(customer_id="cus_b")]
-    )
+    first = build_customer(customer_id="cus_a")
+    # Overlapping pages must not inflate the sync count or retry a failed submission.
+    batch = FakeListResponse([{}, first, first, build_customer(customer_id="cus_b")])
     output = StringIO()
     console = Console(
         file=output,
