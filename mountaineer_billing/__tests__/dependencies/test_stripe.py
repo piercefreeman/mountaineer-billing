@@ -1,5 +1,4 @@
 import asyncio
-from datetime import UTC, datetime
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 from uuid import UUID, uuid4
@@ -11,10 +10,10 @@ from iceaxe import DBConnection
 from iceaxe.mountaineer import DatabaseDependencies
 
 from mountaineer.dependencies import get_function_dependencies
-from mountaineer_auth import AuthDependencies
 
 from mountaineer_billing import dependencies as BillingDependencies
 from mountaineer_billing.__tests__ import conf_models as models
+from mountaineer_billing.__tests__.concurrency import wait_for_blocked_writer
 from mountaineer_billing.dependencies.metered import new_database_session
 from mountaineer_billing.dependencies.stripe import INTERNAL_USER_ID_KEY
 from mountaineer_billing.enums import PriceBillingInterval, StripeStatus
@@ -107,49 +106,50 @@ async def test_checkout_builder(
 async def test_any_subscription(
     stripe_status: StripeStatus,
     expected_subscription: bool,
-    mock_request: Request,
+    config: models.AppConfig,
     user: models.User,
+    other_user: models.User,
     db_connection: DBConnection,
 ) -> None:
-    subscription = models.Subscription(
-        stripe_subscription_id="sub_test_1",
-        stripe_current_period_start=datetime.now(UTC),
-        stripe_current_period_end=datetime.now(UTC),
-        stripe_status=stripe_status,
-        user_id=user.id,
+    await db_connection.insert(
+        [
+            models.Subscription(
+                stripe_subscription_id=sub_id,
+                stripe_current_period_start=None,
+                stripe_current_period_end=None,
+                stripe_status=status,
+                user_id=owner.id,
+            )
+            for owner, sub_id, status in [
+                (other_user, "sub_other", StripeStatus.ACTIVE),
+                (user, "sub_mine", stripe_status),
+            ]
+        ]
     )
-    await db_connection.insert([subscription])
-
-    async with get_function_dependencies(
-        callable=BillingDependencies.any_subscription,
-        request=mock_request,
-        dependency_overrides={
-            DatabaseDependencies.get_db_connection: lambda: db_connection,
-            AuthDependencies.require_valid_user: lambda: user,
-        },
-    ) as values:
-        found_subscription = await BillingDependencies.any_subscription(**values)
-
-    if expected_subscription:
-        assert found_subscription
-        assert found_subscription.id == subscription.id
-    else:
-        assert found_subscription is None
+    found = await BillingDependencies.any_subscription(config, db_connection, user)
+    assert (found.stripe_subscription_id if found else None) == (
+        "sub_mine" if expected_subscription else None
+    )
 
 
 @pytest.mark.asyncio
 async def test_concurrent_first_checkouts_share_a_customer(
-    config: models.AppConfig, user: models.User
+    config: models.AppConfig,
+    user: models.User,
+    db_connection: DBConnection,
 ) -> None:
-    async def lookup() -> str:
-        async with new_database_session(config) as db:
-            return await BillingDependencies.stripe_customer_id_for_user(
-                user.model_copy(), config, db
-            )
-
+    lookup = BillingDependencies.stripe_customer_id_for_user
     with patch("stripe.Customer.create_async") as create:
         create.return_value = stripe.Customer.construct_from({"id": "cus_first"}, None)
-        assert await asyncio.gather(lookup(), lookup()) == ["cus_first", "cus_first"]
+        async with new_database_session(config) as other, asyncio.TaskGroup() as tasks:
+            async with db_connection.transaction():
+                assert (
+                    await lookup(user.model_copy(), config, db_connection)
+                    == "cus_first"
+                )
+                retry = tasks.create_task(lookup(user.model_copy(), config, other))
+                await wait_for_blocked_writer(db_connection, other)
+        assert retry.result() == "cus_first"
         create.assert_awaited_once()
 
 

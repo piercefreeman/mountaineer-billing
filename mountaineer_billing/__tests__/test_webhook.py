@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import hmac
-import json
-import time
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from unittest.mock import AsyncMock
@@ -10,15 +7,18 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
 from iceaxe import DBConnection, select
-from iceaxe.mountaineer import DatabaseDependencies
 
 from mountaineer.config import register_config_in_context
 
 from mountaineer_billing.__tests__ import conf_models as models
-from mountaineer_billing.__tests__.daemons.payloads import API_VERSION
-from mountaineer_billing.webhook import _json_safe_webhook_value, router
+from mountaineer_billing.__tests__.stripe_events import (
+    URL,
+    event_body,
+    signature,
+    webhook_client,
+)
+from mountaineer_billing.webhook import _json_safe_webhook_value
 
 
 def test_json_safe_webhook_value_normalizes_decimal_values() -> None:
@@ -37,7 +37,9 @@ def test_json_safe_webhook_value_normalizes_decimal_values() -> None:
     }
 
 
-URL = "/external/billing/webhooks/stripe"
+CUSTOMER_EVENT = event_body(
+    "evt_same", "customer.updated", {"id": "cus_first", "object": "customer"}
+)
 
 
 @pytest_asyncio.fixture
@@ -47,30 +49,22 @@ async def client(
     config = config.model_copy(
         update={"STRIPE_API_KEY": "sk_test", "STRIPE_WEBHOOK_SECRET": "secret"}
     )
-    app = FastAPI()
-    app.include_router(router)
-    app.dependency_overrides[DatabaseDependencies.get_db_connection] = lambda: (
-        db_connection
-    )
     with register_config_in_context(config):
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
-            base_url="http://test",
-        ) as client:
+        async with webhook_client(db_connection) as client:
             yield client
 
 
-def signature(body: bytes) -> dict[str, str]:
-    timestamp = str(int(time.time()))
-    digest = hmac.digest(b"secret", timestamp.encode() + b"." + body, "sha256").hex()
-    return {"stripe-signature": f"t={timestamp},v1={digest}"}
+@pytest.fixture
+def schedule(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    enqueue = AsyncMock()
+    monkeypatch.setattr("mountaineer_billing.webhook.ReloadStripeObject.run", enqueue)
+    return enqueue
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body",
     [
-        b"",
         b"\xff",
         b"{",
         b'{"object":"event"}',
@@ -83,14 +77,40 @@ async def test_invalid_webhook_returns_400_without_saving(
     client: httpx.AsyncClient,
     db_connection: DBConnection,
     body: bytes,
-    monkeypatch: pytest.MonkeyPatch,
+    schedule: AsyncMock,
 ) -> None:
-    schedule = AsyncMock()
-    monkeypatch.setattr("mountaineer_billing.webhook.ReloadStripeObject.run", schedule)
-    result = await client.post(
-        URL, content=body, headers=signature(body) if body else {}
-    )
+    result = await client.post(URL, content=body, headers=signature(body))
     assert result.status_code == 400
+    assert await db_connection.exec(select(models.StripeEvent)) == []
+    schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "wrong_secret"])
+async def test_unsigned_event_cannot_schedule_or_write(
+    client: httpx.AsyncClient,
+    db_connection: DBConnection,
+    schedule: AsyncMock,
+    missing: bool,
+) -> None:
+    headers = {} if missing else signature(CUSTOMER_EVENT, b"wrong")
+    response = await client.post(URL, content=CUSTOMER_EVENT, headers=headers)
+    assert response.status_code == 400
+    assert await db_connection.exec(select(models.StripeEvent)) == []
+    schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_webhook_write_does_not_enqueue(
+    client: httpx.AsyncClient,
+    db_connection: DBConnection,
+    schedule: AsyncMock,
+) -> None:
+    body = CUSTOMER_EVENT
+    async with db_connection.transaction():
+        await db_connection.conn.execute("SET TRANSACTION READ ONLY")
+        response = await client.post(URL, content=body, headers=signature(body))
+        assert response.status_code == 500
     assert await db_connection.exec(select(models.StripeEvent)) == []
     schedule.assert_not_awaited()
 
@@ -99,29 +119,10 @@ async def test_invalid_webhook_returns_400_without_saving(
 async def test_webhook_retry_schedules_original_event_and_rejects_conflicts(
     client: httpx.AsyncClient,
     db_connection: DBConnection,
-    monkeypatch: pytest.MonkeyPatch,
+    schedule: AsyncMock,
 ) -> None:
-    schedule = AsyncMock(side_effect=[RuntimeError("worker unavailable"), None, None])
-    monkeypatch.setattr("mountaineer_billing.webhook.ReloadStripeObject.run", schedule)
-    body = json.dumps(
-        {
-            "object": "event",
-            "id": "evt_same",
-            "type": "customer.updated",
-            "api_version": API_VERSION,
-            "created": 1,
-            "livemode": False,
-            "pending_webhooks": 0,
-            "data": {"object": {"id": "cus_first", "object": "customer"}},
-        }
-    ).encode()
-    async with db_connection.transaction():
-        await db_connection.conn.execute("SET TRANSACTION READ ONLY")
-        response = await client.post(URL, content=body, headers=signature(body))
-        assert response.status_code == 500
-    assert await db_connection.exec(select(models.StripeEvent)) == []
-    schedule.assert_not_awaited()
-
+    body = CUSTOMER_EVENT
+    schedule.side_effect = [RuntimeError("worker unavailable"), None]
     for status in (500, 200):
         response = await client.post(URL, content=body, headers=signature(body))
         assert response.status_code == status

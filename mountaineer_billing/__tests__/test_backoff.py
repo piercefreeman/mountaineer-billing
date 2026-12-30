@@ -1,84 +1,63 @@
 from typing import assert_type
+from unittest.mock import call, patch
 
 import pytest
 
 from mountaineer_billing.backoff import backoff_fn
 
 
-class CustomTestError(Exception):
-    """
-    Custom exception class for testing.
-    """
-
-
-class AnotherError(Exception):
-    """
-    Another custom exception class for testing.
-    """
-
-
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "raised_exception, handled_exceptions, expected_attempts",
+    "failures, error, delays",
     [
-        (CustomTestError, [CustomTestError], 3),
-        (CustomTestError, [AnotherError], 1),
-        (AnotherError, [CustomTestError, AnotherError], 3),
+        (2, TimeoutError, [1, 2]),
+        (4, TimeoutError, [1, 2, 4]),
+        (1, ValueError, []),
     ],
 )
-@pytest.mark.asyncio
-async def test_backoff(
-    raised_exception: type[Exception],
-    handled_exceptions: list[type[Exception]],
-    expected_attempts: int,
+async def test_retry_stops_on_success_exhaustion_or_unhandled_error(
+    failures: int,
+    error: type[Exception],
+    delays: list[int],
 ) -> None:
-    sync_attempts = 0
-    async_attempts = 0
-
-    @backoff_fn(
-        exceptions=tuple(handled_exceptions),
-        max_tries=3,
-        start_sleep_time=0,
-        max_jitter=0,
+    retry = backoff_fn(
+        max_tries=4, exceptions=(ConnectionError, TimeoutError), max_jitter=0
     )
-    def sync_func() -> None:
-        nonlocal sync_attempts
-        sync_attempts += 1
-        raise raised_exception("Failure")
+    attempts = 0
 
-    @backoff_fn(
-        exceptions=tuple(handled_exceptions),
-        max_tries=3,
-        start_sleep_time=0,
-        max_jitter=0,
-    )
-    async def async_func() -> None:
-        nonlocal async_attempts
-        async_attempts += 1
-        raise raised_exception("Failure")
+    def attempt(value: int, delta: int) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= failures:
+            raise error
+        return value + delta
 
-    with pytest.raises(raised_exception):
-        sync_func()
-    assert sync_attempts == expected_attempts
-
-    with pytest.raises(raised_exception):
-        await async_func()
-    assert async_attempts == expected_attempts
-
-
-@pytest.mark.asyncio
-async def test_backoff_preserves_signature_and_result() -> None:
-    @backoff_fn(max_tries=1)
+    @retry
     def add(value: int, *, delta: int) -> int:
-        return value + delta
+        return attempt(value, delta)
 
-    @backoff_fn(max_tries=1)
+    @retry
     async def add_async(value: int, *, delta: int) -> int:
-        return value + delta
+        return attempt(value, delta)
 
-    assert add.__name__ == "add"
-    assert add_async.__name__ == "add_async"
-    assert assert_type(add(2, delta=3), int) == 5
-    assert assert_type(await add_async(2, delta=3), int) == 5
+    assert add.__name__ == "add" and add_async.__name__ == "add_async"
+    with patch("mountaineer_billing.backoff.sleep") as sleep:
+        if failures == len(delays):
+            assert assert_type(add(2, delta=3), int) == 5
+        else:
+            with pytest.raises(error):
+                add(2, delta=3)
+        assert sleep.call_args_list == [call(delay) for delay in delays]
+        assert attempts == len(delays) + 1
+    attempts = 0
+    with patch("asyncio.sleep") as sleep_async:
+        if failures == len(delays):
+            assert assert_type(await add_async(2, delta=3), int) == 5
+        else:
+            with pytest.raises(error):
+                await add_async(2, delta=3)
+        assert sleep_async.await_args_list == [call(delay) for delay in delays]
+        assert attempts == len(delays) + 1
 
 
 def test_backoff_requires_an_attempt() -> None:

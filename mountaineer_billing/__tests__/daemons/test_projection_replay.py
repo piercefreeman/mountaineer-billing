@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from inspect import unwrap
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,12 +16,14 @@ from mountaineer_billing.__tests__.daemons.payloads import (
     build_active_subscription,
     build_invoice_payload,
     build_one_time_price,
-    build_unpaid_session,
+    build_paid_session,
 )
 from mountaineer_billing.cli.sync_up import upsert_price_mapping
 from mountaineer_billing.daemons.materialize_subscriptions import (
     MaterializedSubscriptionState,
+    MaterializeSubscriptions,
     MaterializeSubscriptionsRequest,
+    MaterializeSubscriptionsResponse,
     build_materialized_subscription_state,
     load_materialization_context,
     persist_materialized_subscription_state,
@@ -114,10 +117,11 @@ def subscription(
     return payload
 
 
-def invoice(*, count: int = 1) -> InvoiceModel:
+def invoice(*amounts: int) -> InvoiceModel:
     template, _ = build_invoice_payload()
     raw = template.model_dump(mode="json")
-    total = 1999 * count
+    amounts = amounts or (1999,)
+    total = sum(amounts)
     raw.update(
         customer=CUSTOMER,
         status="paid",
@@ -130,7 +134,7 @@ def invoice(*, count: int = 1) -> InvoiceModel:
         dict(
             object="line_item",
             id=f"il_{index}",
-            amount=1999,
+            amount=amount,
             currency="usd",
             discountable=False,
             discounts=[],
@@ -138,53 +142,25 @@ def invoice(*, count: int = 1) -> InvoiceModel:
             metadata={},
             period=dict(start=1, end=2),
             quantity=1,
-            subtotal=1999,
+            subtotal=amount,
             invoice="in_test",
             pricing=dict(
                 type="price_details",
-                unit_amount_decimal="1999",
+                unit_amount_decimal=str(amount),
                 price_details=dict(price="price_pack", product="prod_pack"),
             ),
         )
-        for index in range(count)
+        for index, amount in enumerate(amounts)
     ]
     return InvoiceModel.model_validate(raw)
 
 
 def checkout(*, discount: int = 0, invoice_id: str | None = None) -> Session:
-    template, _ = build_unpaid_session()
-    raw = template.model_dump(mode="json")
-    price = build_one_time_price(
-        price_id="price_pack", product_id="prod_pack", unit_amount=1999
+    return Session.model_validate(
+        build_paid_session(
+            customer_id=CUSTOMER, discount=discount, invoice_id=invoice_id
+        )
     )
-    item = dict(
-        id="li_1",
-        object="item",
-        amount_discount=discount,
-        amount_subtotal=1999,
-        amount_tax=0,
-        amount_total=1999 - discount,
-        currency="usd",
-        price=price.model_dump(mode="json"),
-        quantity=1,
-    )
-    raw.update(
-        customer=CUSTOMER,
-        payment_status="paid",
-        status="complete",
-        invoice=invoice_id,
-        amount_subtotal=1999,
-        amount_total=1999 - discount,
-        currency="usd",
-        payment_intent="pi_1",
-        line_items=dict(
-            object="list",
-            url="/v1/checkout/sessions/cs_test/line_items",
-            data=[item],
-            has_more=False,
-        ),
-    )
-    return Session.model_validate(raw)
 
 
 async def save(
@@ -213,30 +189,118 @@ async def rebuild(db: DBConnection, config: models.AppConfig) -> None:
     await persist_materialized_subscription_state(await build(db, config), config, db)
 
 
-@pytest.mark.parametrize("same_second", [False, True])
-async def test_late_active_event_cannot_undo_cancellation(
+async def test_materialization_replays_without_duplicating_a_pack_or_subscription(
+    db_connection: DBConnection,
+    config: models.AppConfig,
+    user: models.User,
+) -> None:
+    await save(db_connection, config, checkout())
+    await save(db_connection, config, subscription())
+    workflow = MaterializeSubscriptions()
+    for run in (MaterializeSubscriptions.run, unwrap(MaterializeSubscriptions.run)):
+        response = await run(
+            workflow, stripe_customer_id=CUSTOMER, internal_user_id=user.id
+        )
+        assert response == MaterializeSubscriptionsResponse(
+            stripe_customer_id=CUSTOMER,
+            user_id=user.id,
+            checkout_session_count=1,
+            subscription_count=1,
+            resource_access_count=2,
+            payment_count=1,
+        )
+        [session] = await db_connection.exec(select(models.CheckoutSession))
+        assert session.stripe_checkout_session_id == "cs_test"
+        assert session.stripe_payment_intent_id == "pi_1"
+        assert session.stripe_customer_id == CUSTOMER
+        [plan] = await db_connection.exec(select(models.Subscription))
+        assert plan.stripe_subscription_id == "sub_test"
+        assert plan.stripe_status == StripeStatus.ACTIVE
+        grants = await db_connection.exec(select(models.ResourceAccess))
+        assert sorted(
+            (g.product_id, g.stripe_price_id, g.is_perpetual) for g in grants
+        ) == [
+            (models.ProductID.ONEOFF_50_ITEMS, "price_pack", True),
+            (models.ProductID.SUBSCRIPTION_GOLD, "price_plan", False),
+        ]
+        [payment] = await db_connection.exec(select(models.Payment))
+        assert payment.paid_amount == 1999
+        assert payment.stripe_customer_id == CUSTOMER
+        assert payment.stripe_price_id == "price_pack"
+        [state] = await db_connection.exec(select(models.BillingProjectionState))
+        assert state.projection_status == SyncStatus.CLEAN
+        assert state.stripe_customer_id == CUSTOMER
+
+
+async def test_rebuild_preserves_another_customers_rows_and_manual_grants(
+    db_connection: DBConnection,
+    config: models.AppConfig,
+    other_user: models.User,
+) -> None:
+    await save(db_connection, config, checkout())
+    await save(db_connection, config, subscription())
+    await rebuild(db_connection, config)
+    manual = models.ResourceAccess(
+        user_id=other_user.id,
+        product_id=models.ProductID.ONEOFF_50_ITEMS,
+        is_perpetual=True,
+        started_datetime=None,
+    )
+    await db_connection.insert([manual])
+    [session] = await db_connection.exec(select(models.CheckoutSession))
+    [plan] = await db_connection.exec(select(models.Subscription))
+    [payment] = await db_connection.exec(select(models.Payment))
+    grants = await db_connection.exec(select(models.ResourceAccess))
+    assert len(grants) == 3
+
+    # This customer has no Stripe history. Rebuilding them should replace nothing.
+    await persist_materialized_subscription_state(
+        MaterializedSubscriptionState(
+            user_id=other_user.id, stripe_customer_id="cus_other"
+        ),
+        config,
+        db_connection,
+    )
+    assert await db_connection.exec(select(models.CheckoutSession)) == [session]
+    assert await db_connection.exec(select(models.Subscription)) == [plan]
+    assert await db_connection.exec(select(models.Payment)) == [payment]
+    remaining = await db_connection.exec(select(models.ResourceAccess))
+    assert {g.id: g for g in remaining} == {g.id: g for g in grants}
+    [linked] = await db_connection.exec(
+        select(models.User).where(models.User.id == other_user.id)
+    )
+    assert linked.stripe_customer_id == "cus_other"
+
+
+@pytest.mark.parametrize("arrival", ["older_active", "active_first", "canceled_first"])
+async def test_cancellation_wins_against_late_or_conflicting_active_events(
     db_connection: DBConnection,
     config: models.AppConfig,
     user: models.User,
     monkeypatch: pytest.MonkeyPatch,
-    same_second: bool,
+    arrival: str,
 ) -> None:
-    canceled = subscription("canceled")
+    active, canceled = subscription(), subscription("canceled")
     lookup = AsyncMock(
         return_value=stripe.Subscription.construct_from(
             canceled.model_dump(mode="json"), None
         )
     )
     monkeypatch.setattr(stripe.Subscription, "retrieve_async", lookup)
-    await save(db_connection, config, canceled)
-    await save(db_connection, config, subscription(), NOW if same_second else EARLIER)
+    first, second = (
+        (active, canceled) if arrival == "active_first" else (canceled, active)
+    )
+    await save(db_connection, config, first)
+    await save(
+        db_connection, config, second, EARLIER if arrival == "older_active" else NOW
+    )
     await rebuild(db_connection, config)
     [plan] = await db_connection.exec(select(models.Subscription))
     [snapshot] = await db_connection.exec(select(models.StripeObject))
     assert plan.stripe_status == StripeStatus.CANCELED
     assert snapshot.latest_event_created_at == NOW
     assert await get_user_resources(config, db_connection, user) == []
-    assert lookup.await_count == int(same_second)
+    assert lookup.await_count == int(arrival != "older_active")
 
 
 @pytest.mark.parametrize("change", ["cancellation", "invoice"])
@@ -381,39 +445,41 @@ async def test_repricing_preserves_existing_subscription_and_one_time_grants(
     assert len(await db_connection.exec(select(models.Payment))) == 2
 
 
-@pytest.mark.parametrize(
-    "case,expected",
-    [
-        ("discount", 1499),
-        ("invoice_lines", 3998),
-        ("invoice_first", 1999),
-        ("checkout_first", 1999),
-    ],
-)
-async def test_paid_totals_after_replay(
-    db_connection: DBConnection, config: models.AppConfig, case: str, expected: int
+async def test_checkout_discount_survives_replay(
+    db_connection: DBConnection, config: models.AppConfig
 ) -> None:
-    if case == "discount":
-        await save(db_connection, config, checkout(discount=500))
-    elif case == "invoice_lines":
-        await save(db_connection, config, invoice(count=2))
-    else:
-        order = [invoice(), checkout(invoice_id="in_test")]
-        if case == "checkout_first":
-            order.reverse()
-        for obj in order:
-            await save(db_connection, config, obj)
-            await rebuild(db_connection, config)
-            assert len(await db_connection.exec(select(models.Payment))) == 1
+    await save(db_connection, config, checkout(discount=500))
+    for _ in range(2):
+        await rebuild(db_connection, config)
+        [payment] = await db_connection.exec(select(models.Payment))
+        assert payment.paid_amount == 1499
+        assert payment.total_price_amount == 1999
+        assert payment.price_ratio == pytest.approx(1499 / 1999)
+        assert len(await db_connection.exec(select(models.ResourceAccess))) == 1
+
+
+@pytest.mark.parametrize("invoice_first", [True, False])
+async def test_invoice_supplies_the_ledger_and_checkout_supplies_the_grant(
+    db_connection: DBConnection,
+    config: models.AppConfig,
+    invoice_first: bool,
+) -> None:
+    bill, sale = invoice(999, 1000), checkout(invoice_id="in_test")
+    first, second = (bill, sale) if invoice_first else (sale, bill)
+    await save(db_connection, config, first)
+    await rebuild(db_connection, config)
+    early = await db_connection.exec(select(models.Payment))
+    assert sorted(p.paid_amount for p in early) == (
+        [999, 1000] if invoice_first else [1999]
+    )
+    await save(db_connection, config, second)
     for _ in range(2):
         await rebuild(db_connection, config)
         payments = await db_connection.exec(select(models.Payment))
-        assert sum(p.paid_amount for p in payments) == expected
-        if case != "invoice_lines":
-            assert len(await db_connection.exec(select(models.ResourceAccess))) == 1
-        if case == "discount":
-            assert payments[0].total_price_amount == 1999
-            assert payments[0].price_ratio == pytest.approx(1499 / 1999)
+        assert sorted(p.paid_amount for p in payments) == [999, 1000]
+        assert all(p.stripe_invoice_id == "in_test" for p in payments)
+        [grant] = await db_connection.exec(select(models.ResourceAccess))
+        assert grant.stripe_price_id == "price_pack"
 
 
 async def test_stale_worker_cannot_clear_first_failed_invoice(
@@ -438,13 +504,14 @@ async def test_stale_worker_cannot_clear_first_failed_invoice(
     assert state.projection_status == SyncStatus.PENDING
 
 
-async def test_conflicting_invoice_events_in_the_same_second_use_the_paid_invoice(
+@pytest.mark.parametrize("paid_first", [True, False])
+async def test_conflicting_invoice_events_in_the_same_second_use_stripes_answer(
+    paid_first: bool,
     db_connection: DBConnection,
     config: models.AppConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paid = invoice()
-    await save(db_connection, config, paid)
     lookup = AsyncMock(
         return_value=stripe.Invoice.construct_from(paid.model_dump(mode="json"), None)
     )
@@ -452,7 +519,8 @@ async def test_conflicting_invoice_events_in_the_same_second_use_the_paid_invoic
     unpaid = InvoiceModel.model_validate(
         {**paid.model_dump(mode="json"), "status": "open", "amount_paid": 0}
     )
-    await save(db_connection, config, unpaid)
+    for event in (paid, unpaid) if paid_first else (unpaid, paid):
+        await save(db_connection, config, event)
     await rebuild(db_connection, config)
     [payment] = await db_connection.exec(select(models.Payment))
     assert payment.paid_amount == 1999
@@ -480,15 +548,19 @@ async def test_page_failure_preserves_previous_snapshot_until_retry(
         target = "stripe.Invoice.list_lines_async"
     await save(db_connection, config, payload, EARLIER)
     await rebuild(db_connection, config)
+    [before] = await db_connection.exec(select(models.StripeObject))
     data = payload.model_dump(mode="json")
     first = data[field]
     first["has_more"] = True
     partial = type(payload).model_validate(data)
     [item] = first["data"]
+    overlap = {**item, "id": item["id"] + "_2"}
+    first["data"] = [item, overlap]
+    last = {**item, "id": item["id"] + "_3"}
     second = {
         **first,
         "has_more": False,
-        "data": [item, {**item, "id": item["id"] + "_2"}],
+        "data": [overlap, last],
     }
     fetch = AsyncMock()
     fetch.side_effect = [
@@ -510,6 +582,10 @@ async def test_page_failure_preserves_previous_snapshot_until_retry(
         await save(db_connection, config, partial)
     with pytest.raises(stripe.APIConnectionError):
         await save(db_connection, config, partial)
+    [after] = await db_connection.exec(select(models.StripeObject))
+    assert after.subscription == before.subscription
+    assert after.invoice == before.invoice
+    assert after.checkout_session == before.checkout_session
     # An intervening replay of the previous event must not clear the retry marker.
     await save(db_connection, config, payload, EARLIER)
     [saved] = await db_connection.exec(select(models.StripeObject))
@@ -526,7 +602,17 @@ async def test_page_failure_preserves_previous_snapshot_until_retry(
     rows = await db_connection.exec(
         select(models.ResourceAccess if family == "subscription" else models.Payment)
     )
-    assert len(rows) == 2
+    assert len(rows) == 3
+    [complete] = await db_connection.exec(select(models.StripeObject))
+    payload_data = (
+        complete.subscription or complete.invoice or complete.checkout_session
+    )
+    assert isinstance(payload_data, dict)
+    assert {line["id"] for line in payload_data[field]["data"]} == {
+        item["id"],
+        overlap["id"],
+        last["id"],
+    }
 
 
 @pytest.mark.parametrize("trial_units", [0, 3, 20])

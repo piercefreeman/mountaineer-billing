@@ -4,7 +4,7 @@ import importlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -104,49 +104,86 @@ async def test_summarize_page_dom_includes_iframes() -> None:
     assert 'name="cardnumber"' in summary
 
 
-@pytest.mark.asyncio
-async def test_type_into_first_visible_locator_raises_timeout_error() -> None:
-    with patch(
-        "integration_runner.browser._find_first_visible_locator",
-        new=AsyncMock(return_value=None),
-    ):
-        with pytest.raises(BrowserActionTimeoutError, match="card number input"):
-            await _type_into_first_visible_locator(
-                object(),
-                locator_factories=[],
-                value="4242424242424242",
-                description="card number",
-            )
+@pytest.fixture
+def checkout_page(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    # One poll is enough for a static frame. Keep the real selector search.
+    monkeypatch.setattr(browser_module, "FIELD_POLL_ATTEMPTS", 1)
+    monkeypatch.setattr(browser_module, "FIELD_POLL_INTERVAL_SECONDS", 0)
+    missing = SimpleNamespace(count=AsyncMock(return_value=0))
+
+    def scope() -> SimpleNamespace:
+        return SimpleNamespace(
+            locator=lambda selector: missing,
+            get_by_placeholder=lambda pattern: missing,
+            get_by_label=lambda pattern: missing,
+            get_by_role=lambda role, name: missing,
+        )
+
+    page = scope()
+    page.frames = [scope()]
+    page.wait_for_timeout = AsyncMock()
+    return page
 
 
 @pytest.mark.asyncio
-async def test_select_card_payment_method_clicks_card_option_button() -> None:
-    fake_page = SimpleNamespace(wait_for_timeout=AsyncMock())
-    fake_locator = SimpleNamespace(click=AsyncMock())
-
-    with patch(
-        "integration_runner.browser._find_first_visible_locator",
-        new=AsyncMock(side_effect=[None, fake_locator]),
-    ) as mock_find_locator:
-        await _select_card_payment_method(fake_page)
-
-    assert mock_find_locator.await_count == 2
-    fake_locator.click.assert_awaited_once_with(force=True)
-    fake_page.wait_for_timeout.assert_awaited_once_with(250)
+async def test_hidden_input_does_not_receive_card_details(
+    checkout_page: SimpleNamespace,
+) -> None:
+    hidden = SimpleNamespace(
+        is_visible=AsyncMock(return_value=False), click=AsyncMock()
+    )
+    checkout_page.locator = lambda selector: SimpleNamespace(
+        count=AsyncMock(return_value=1), first=hidden
+    )
+    with pytest.raises(BrowserActionTimeoutError, match="card number input"):
+        await _type_into_first_visible_locator(
+            checkout_page,
+            locator_factories=browser_module._card_number_locator_factories(),
+            value="4242424242424242",
+            description="card number",
+        )
+    hidden.click.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_maybe_uncheck_save_information_uses_checkbox_state() -> None:
-    fake_page = object()
-    fake_locator = SimpleNamespace(
-        is_checked=AsyncMock(return_value=True),
+@pytest.mark.parametrize("method", ["button", "radio"])
+async def test_card_option_in_a_frame(
+    checkout_page: SimpleNamespace, method: str
+) -> None:
+    frame = checkout_page.frames[0]
+    card = SimpleNamespace(is_visible=AsyncMock(return_value=True), click=AsyncMock())
+    option = SimpleNamespace(count=AsyncMock(return_value=1), first=card)
+    if method == "button":
+        frame.get_by_role = lambda role, name: (
+            option
+            if role == "button" and name.search("Pay with card")
+            else pytest.fail("wrong payment button")
+        )
+    else:
+        missing = frame.get_by_label
+        frame.get_by_label = lambda name: (
+            option if name.search("Card") else missing(name)
+        )
+    await _select_card_payment_method(checkout_page)
+    card.click.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked", [True, False])
+async def test_uncheck_only_if_information_would_be_saved(
+    checkout_page: SimpleNamespace,
+    checked: bool,
+) -> None:
+    box = SimpleNamespace(
+        is_visible=AsyncMock(return_value=True),
+        is_checked=AsyncMock(return_value=checked),
         uncheck=AsyncMock(),
     )
-
-    with patch(
-        "integration_runner.browser._find_first_visible_locator",
-        new=AsyncMock(return_value=fake_locator),
-    ):
-        await _maybe_uncheck_save_information(fake_page)
-
-    fake_locator.uncheck.assert_awaited_once_with(force=True)
+    checkbox = SimpleNamespace(count=AsyncMock(return_value=1), first=box)
+    checkout_page.get_by_role = lambda role, name: (
+        checkbox
+        if role == "checkbox" and name.search("Save my information")
+        else pytest.fail("wrong checkbox")
+    )
+    await _maybe_uncheck_save_information(checkout_page)
+    assert box.uncheck.await_count == int(checked)

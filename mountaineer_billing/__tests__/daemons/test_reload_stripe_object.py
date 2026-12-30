@@ -15,6 +15,7 @@ from mountaineer_billing.__tests__.daemons.payloads import (
     build_active_subscription,
     build_invoice_payload,
     build_one_time_price,
+    build_paid_session,
     build_unpaid_session,
 )
 from mountaineer_billing.daemons import reload_stripe_object as reload
@@ -23,6 +24,7 @@ from mountaineer_billing.daemons.reload_stripe_object import (
     ReloadStripeObjectResponse,
 )
 from mountaineer_billing.enums import SyncStatus
+from mountaineer_billing.models import PrepaidTerms
 from mountaineer_billing.stripe.v2026_03_25_dahlia.models import (
     ChargeModel,
     CustomerModel,
@@ -33,7 +35,6 @@ from mountaineer_billing.stripe.v2026_03_25_dahlia.models import (
     SubscriptionModel,
 )
 from mountaineer_billing.stripe.v2026_03_25_dahlia.models.checkout import (
-    PaymentStatus,
     Session,
 )
 
@@ -272,39 +273,34 @@ async def test_reload_stripe_object_workflow_happy_path(
     )
 
     workflow = ReloadStripeObject()
-    response = await workflow.run(event_id=event_id)
-
-    assert response == expected_response
-    # Replay through the Python definition as well as Waymark’s compiled workflow.
-    assert (
-        await unwrap(ReloadStripeObject.run)(workflow, event_id=event_id)
-        == expected_response
-    )
-    saved_objects = await db_connection.exec(
-        select(models.StripeObject).where(
-            models.StripeObject.stripe_id == expected_response.stripe_object_id
+    # Check each write before replay can repair it.
+    for run in (ReloadStripeObject.run, unwrap(ReloadStripeObject.run)):
+        assert await run(workflow, event_id=event_id) == expected_response
+        saved_objects = await db_connection.exec(
+            select(models.StripeObject).where(
+                models.StripeObject.stripe_id == expected_response.stripe_object_id
+            )
         )
-    )
 
-    assert len(saved_objects) == 1
-    saved_object = saved_objects[0]
-    assert saved_object.object_type == object_type
-    assert saved_object.sync_status == SyncStatus.CLEAN
-    assert saved_object.stripe_customer_id == expected_customer_id
-    typed_payload = getattr(saved_object, typed_field)
-    assert isinstance(typed_payload, dict)
-    assert typed_payload["id"] == expected_response.stripe_object_id
+        assert len(saved_objects) == 1
+        saved_object = saved_objects[0]
+        assert saved_object.object_type == object_type
+        assert saved_object.sync_status == SyncStatus.CLEAN
+        assert saved_object.stripe_customer_id == expected_customer_id
+        typed_payload = getattr(saved_object, typed_field)
+        assert isinstance(typed_payload, dict)
+        assert typed_payload["id"] == expected_response.stripe_object_id
 
-    projection_states = await db_connection.exec(
-        select(models.BillingProjectionState).where(
-            models.BillingProjectionState.stripe_customer_id == expected_customer_id
+        projection_states = await db_connection.exec(
+            select(models.BillingProjectionState).where(
+                models.BillingProjectionState.stripe_customer_id == expected_customer_id
+            )
         )
-    )
-    if expected_customer_id is None:
-        assert projection_states == []
-    else:
-        assert len(projection_states) == 1
-        assert projection_states[0].projection_status == SyncStatus.CLEAN
+        if expected_customer_id is None:
+            assert projection_states == []
+        else:
+            assert len(projection_states) == 1
+            assert projection_states[0].projection_status == SyncStatus.CLEAN
 
 
 @pytest.mark.asyncio
@@ -425,36 +421,17 @@ async def test_paid_checkout_fetches_missing_or_partial_items(
         upsert_stripe_object_snapshot,
     )
 
-    session, customer = build_unpaid_session()
-    session.payment_status = PaymentStatus.paid
-    session.client_reference_id = str(user.id)
-    price = build_one_time_price(
-        price_id="price_pack", product_id="prod_pack", unit_amount=1999
-    )
-    item = dict(
-        id="li_1",
-        object="item",
-        amount_discount=0,
-        amount_subtotal=1999,
-        amount_tax=0,
-        amount_total=1999,
-        currency="usd",
-        price=price.model_dump(mode="json"),
-        quantity=1,
-    )
-    items = {
-        "object": "list",
-        "data": [item],
-        "has_more": True,
-        "url": "/v1/checkout/sessions/cs_test/line_items",
-    }
-    if included != "missing":
-        embedded = (
-            items if included == "partial" else {**items, "data": [], "has_more": False}
-        )
-        session = Session.model_validate(
-            {**session.model_dump(mode="json"), "line_items": embedded}
-        )
+    customer = "cus_checkout"
+    raw = build_paid_session(customer_id=customer)
+    raw["client_reference_id"] = str(user.id)
+    items = raw.pop("line_items")
+    items["has_more"] = True
+    [item] = items["data"]
+    if included == "partial":
+        raw["line_items"] = items
+    elif included != "missing":
+        raw["line_items"] = {**items, "data": [], "has_more": False}
+    session = Session.model_validate(raw)
     page = stripe.ListObject.construct_from(items, None)
     next_page = AsyncMock(
         return_value=stripe.ListObject.construct_from(
@@ -470,7 +447,7 @@ async def test_paid_checkout_fetches_missing_or_partial_items(
                 product_id=models.ProductID.ONEOFF_50_ITEMS,
                 price_id=models.PriceID.DEFAULT,
                 frequency=models.PriceBillingInterval.ONETIME,
-                stripe_price_id=price.id,
+                stripe_price_id=item["price"]["id"],
             )
         ]
     )
@@ -561,7 +538,6 @@ async def test_missing_event_cannot_be_replayed(db_connection: DBConnection) -> 
 )
 async def test_reload_requires_its_own_payload(
     action: Callable[..., Awaitable[ReloadStripeObjectResponse]],
-    db_connection: DBConnection,
 ) -> None:
     event = build_event_model(
         event_id="evt_1",
@@ -575,8 +551,7 @@ async def test_reload_requires_its_own_payload(
         payload=reload.ReloadStripeObjectPayload(event=event),
     )
     with pytest.raises(ValueError, match="payload is required"):
-        await action(request)
-    assert await db_connection.exec(select(models.StripeObject)) == []
+        await unwrap(action)(request)
 
 
 @pytest.mark.parametrize(
@@ -624,3 +599,56 @@ def test_legacy_stripe_serialization_and_unsupported_objects() -> None:
         reload.stripe_object_to_dict("prod_1")
     with pytest.raises(ValueError, match="valid dictionary"):
         RemoteProduct.model_validate("prod_1")
+
+
+@pytest.mark.parametrize(
+    "target, field, value, error",
+    [
+        ("session", "customer", "cus_other", "customer mismatch"),
+        ("session", "client_reference_id", "someone_else", "customer mismatch"),
+        ("session", "currency", "eur", "payment mismatch"),
+        ("session", "amount_total", 1, "payment mismatch"),
+        ("session", "payment_intent", None, "completed one-time"),
+        ("session", "payment_intent", "", "completed one-time"),
+        ("session", "subscription", "sub_other", "completed one-time"),
+        ("session", "mode", "setup", "payment session"),
+        ("session", "status", "open", "completed one-time"),
+        ("items", "data", [], "one prepaid pack"),
+        ("items", "has_more", True, "one prepaid pack"),
+        ("price", "id", "price_other", "pack mismatch"),
+        ("price", "unit_amount", 1, "pack price mismatch"),
+        ("price", "currency", "eur", "pack price mismatch"),
+        ("item", "quantity", 2, "pack mismatch"),
+        ("item", "quantity", 0, "pack mismatch"),
+        ("item", "quantity", None, "pack mismatch"),
+        ("item", "amount_total", 1, "pack total mismatch"),
+        ("item", "amount_subtotal", 1, "pack total mismatch"),
+        ("item", "currency", "eur", "pack total mismatch"),
+    ],
+)
+def test_prepaid_checkout_requires_exact_payment(
+    target: str, field: str, value: object, error: str
+) -> None:
+    user_id = uuid4()
+    terms = PrepaidTerms(
+        user_id=str(user_id),
+        stripe_customer_id="cus_pack",
+        stripe_price_id="price_pack",
+        product_id=models.ProductID.ONEOFF_50_ITEMS,
+        price_id=models.PriceID.DEFAULT,
+        metered_id=models.MeteredID.ITEM_GENERATION,
+        units=50,
+        amount=1999,
+        currency="usd",
+    )
+    raw = build_paid_session(customer_id="cus_pack")
+    raw["client_reference_id"] = str(user_id)
+    items = raw["line_items"]
+    [item] = items["data"]
+    parts = {"session": raw, "items": items, "item": item, "price": item["price"]}
+    parts[target][field] = value
+    session = Session.model_validate(raw)
+    with pytest.raises(ValueError, match=error):
+        reload.validate_prepaid_checkout(
+            session, terms, user_id=user_id, stripe_customer_id="cus_pack"
+        )

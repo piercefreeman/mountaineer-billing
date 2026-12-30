@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import asyncpg
 import pytest
 from fastapi import Request
-from iceaxe import DBConnection, Field, TableBase, UniqueConstraint, select
+from iceaxe import DBConnection, select
 from iceaxe.mountaineer import DatabaseDependencies
 
 from mountaineer import Depends
@@ -30,102 +30,60 @@ from mountaineer_billing.dependencies.metered import (
 from mountaineer_billing.metered import metered_atomic_increase
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "capacity_allocation, value, expected_variable_usage, expected_perpetual_usage",
+    "variable, perpetual, units, expected",
     [
-        # Only draw from perpetual
-        (
-            CapacityAllocation(perpetual=5, variable=0),
-            2,
-            0,
-            2,
-        ),
-        # Only draw from variable
-        (
-            CapacityAllocation(perpetual=0, variable=5),
-            2,
-            2,
-            0,
-        ),
-        # Prefer to draw from variable if there are credits in both
-        (
-            CapacityAllocation(perpetual=5, variable=5),
-            2,
-            2,
-            0,
-        ),
-        # Draw from variable and then overflow to perpetual
-        (
-            CapacityAllocation(perpetual=5, variable=5),
-            8,
-            5,
-            3,
-        ),
-        # Unexpected in practice but we allow users to go negative. We expect
-        # negative values will draw from variable quota
-        (
-            CapacityAllocation(perpetual=5, variable=5),
-            20,
-            15,
-            5,
-        ),
-        # Negative values should credit their account
-        (
-            CapacityAllocation(perpetual=5, variable=5),
-            -20,
-            # Allocation will only go to variable
-            -20,
-            # We won't actually log any perpetual usage
-            0,
-        ),
+        (0, 5, 2, (0, 2)),
+        (5, 0, 2, (2, 0)),
+        (5, 5, 2, (2, 0)),
+        (5, 5, 8, (5, 3)),
+        (5, 5, 20, (15, 5)),  # Overage stays variable.
+        (5, 5, -20, (-20, 0)),  # Refunds never create permanent credits.
     ],
 )
-async def test_record_metered_usage(
-    mock_request: Request,
-    capacity_allocation: CapacityAllocation,
-    value: int,
-    expected_perpetual_usage: int,
-    expected_variable_usage: int,
-    user: models.User,
-    db_connection: DBConnection,
+def test_split_debit_spends_renewable_quota_first(
+    variable: int,
+    perpetual: int,
+    units: int,
+    expected: tuple[int, int],
 ) -> None:
-    dependency = record_metered_usage(
-        metered_id=models.MeteredID.ITEM_GENERATION,
-        add_value=value,
+    debit = CapacityAllocation(variable=variable, perpetual=perpetual).split_debit(
+        units
     )
+    assert (debit.variable, debit.perpetual) == expected
 
-    async with get_function_dependencies(
-        callable=dependency,
-        request=mock_request,
-        dependency_overrides={
-            AuthDependencies.require_valid_user: lambda: user,
-            get_user_allocation_metered: lambda: {
-                models.MeteredID.ITEM_GENERATION: capacity_allocation
+
+@pytest.mark.asyncio
+async def test_split_debit_and_refund_through_billing_dependencies(
+    mock_request: Request, user: models.User, db_connection: DBConnection
+) -> None:
+    await db_connection.insert(
+        [
+            models.ResourceAccess(
+                user_id=user.id,
+                started_datetime=None,
+                product_id=product,
+                is_perpetual=product == models.ProductID.ONEOFF_50_ITEMS,
+            )
+            for product in (
+                models.ProductID.SUBSCRIPTION_GOLD,
+                models.ProductID.ONEOFF_50_ITEMS,
+            )
+        ]
+    )
+    for units, expected in [(23, {False: 20, True: 3}), (-4, {False: 16, True: 3})]:
+        dependency = record_metered_usage(models.MeteredID.ITEM_GENERATION, units)
+        async with get_function_dependencies(
+            callable=dependency,
+            request=mock_request,
+            dependency_overrides={
+                DatabaseDependencies.get_db_connection: lambda: db_connection
             },
-        },
-    ) as values:
-        async for _ in dependency(**values):
-            pass
-
-    # Retrieve the latest billed
-    metered_usage_query = select(models.MeteredUsage)
-    metered_usage = await db_connection.exec(metered_usage_query)
-
-    perpetual_allocation = [usage for usage in metered_usage if usage.is_perpetual]
-    variable_allocation = [usage for usage in metered_usage if not usage.is_perpetual]
-
-    if expected_perpetual_usage:
-        assert len(perpetual_allocation) == 1
-        assert perpetual_allocation[0].metered_usage == expected_perpetual_usage
-    else:
-        assert len(perpetual_allocation) == 0
-
-    if expected_variable_usage:
-        assert len(variable_allocation) == 1
-        assert variable_allocation[0].metered_usage == expected_variable_usage
-    else:
-        assert len(variable_allocation) == 0
+        ) as values:
+            async with asynccontextmanager(dependency)(**values):
+                pass
+        rows = await db_connection.exec(select(models.MeteredUsage))
+        assert {row.is_perpetual: row.metered_usage for row in rows} == expected
 
 
 @pytest.mark.asyncio
@@ -206,14 +164,27 @@ async def test_concurrent_debits_share_the_remaining_monthly_quota(
     )
     allocation = get_user_allocation_metered(config, grants)
 
-    async def spend() -> None:
+    def spend() -> AbstractAsyncContextManager[bool]:
         record = record_metered_usage(meter, 7, operation_id=uuid4())
-        async with asynccontextmanager(record)(
+        return asynccontextmanager(record)(
             user=user, countdown_allocation=allocation, config=config, db_config=config
-        ):
+        )
+
+    async def compete() -> None:
+        async with spend():
             pass
 
-    await asyncio.gather(spend(), spend(), spend())
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        async with spend():
+            tasks.create_task(compete())
+            tasks.create_task(compete())
+            # Keep the first debit uncommitted until both other sessions queue.
+            while not await db_connection.conn.fetchval(
+                """SELECT count(*) = 2 FROM pg_locks
+                   WHERE locktype = 'advisory' AND NOT granted
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"""
+            ):
+                await asyncio.sleep(0)
     rows = await db_connection.exec(
         select(models.MeteredUsage).where(
             models.MeteredUsage.metered_date > previous.date()
@@ -221,19 +192,6 @@ async def test_concurrent_debits_share_the_remaining_monthly_quota(
     )
     assert {row.is_perpetual: row.metered_usage for row in rows} == {False: 20, True: 1}
     assert await Prepaid(config, db_connection, user, meter).balance() == 0
-
-
-class ConstraintUser(TableBase):
-    """
-    Create a database mock with a constraint that we can use to trigger
-    a SQL rollback required error
-
-    """
-
-    id: int | None = Field(default=None, primary_key=True)
-    name: str = Field(unique=True)
-
-    table_args = [UniqueConstraint(columns=["name"])]
 
 
 @pytest.mark.asyncio
@@ -265,8 +223,7 @@ async def test_record_metered_usage_failures(
         if failure_type == "user":
             raise ValueError(failure_type)
         if failure_type == "user_db":
-            await db_connection.insert([ConstraintUser(name="Alice")])
-            await db_connection.insert([ConstraintUser(name="Alice")])
+            await db_connection.insert([user.model_copy()])
 
     expected_error = (
         pytest.raises(asyncpg.exceptions.UniqueViolationError)

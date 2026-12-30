@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterator
+import asyncio
+import json
+from collections.abc import Iterator
+from functools import partial
 from io import StringIO
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import stripe
@@ -10,17 +14,23 @@ from click.testing import CliRunner
 from iceaxe import DBConnection, select
 from rich.console import Console
 
+from mountaineer.config import register_config_in_context
+
 from mountaineer_billing.__tests__ import conf_models as models
+from mountaineer_billing.__tests__.cli.catalog import build_price
 from mountaineer_billing.cli.main import billing_sync
 from mountaineer_billing.cli.sync_down import StripeSyncDown
 from mountaineer_billing.cli.sync_down_reporter import RichSyncDownReporter
 from mountaineer_billing.cli.sync_up import (
     INTERNAL_FREQUENCY_KEY,
-    INTERNAL_PRICE_ID_KEY,
     INTERNAL_PRODUCT_ID_KEY,
 )
 from mountaineer_billing.dependencies.stripe import stripe_price_id_for_product
 from mountaineer_billing.enums import PriceBillingInterval, SyncStatus
+from mountaineer_billing.stripe.types import (
+    StripeProductAdapter,
+    StripeSubscriptionAdapter,
+)
 
 
 class FakeListResponse:
@@ -38,34 +48,6 @@ def build_customer(*, customer_id: str = "cus_test") -> stripe.Customer:
             "id": customer_id,
             "created": 1,
             "livemode": False,
-        },
-        key="test_stripe_key",
-    )
-
-
-def build_price(*, stripe_price_id: str = "price_test") -> stripe.Price:
-    return stripe.Price.construct_from(
-        {
-            "object": "price",
-            "id": stripe_price_id,
-            "active": True,
-            "billing_scheme": "per_unit",
-            "created": 1,
-            "currency": "usd",
-            "livemode": False,
-            "metadata": {
-                INTERNAL_PRODUCT_ID_KEY: str(models.ProductID.SUBSCRIPTION_GOLD),
-                INTERNAL_PRICE_ID_KEY: str(models.PriceID.DEFAULT),
-                INTERNAL_FREQUENCY_KEY: PriceBillingInterval.MONTH.value,
-            },
-            "product": "prod_test",
-            "type": "recurring",
-            "unit_amount": 2999,
-            "recurring": {
-                "interval": "month",
-                "interval_count": 1,
-                "usage_type": "licensed",
-            },
         },
         key="test_stripe_key",
     )
@@ -113,77 +95,20 @@ def build_subscription() -> stripe.Subscription:
             "livemode": False,
             "metadata": {},
             "start_date": 1,
-            "status": "active",
+            "status": "canceled",
         },
         key="test_stripe_key",
     )
 
 
 @pytest.mark.asyncio
-async def test_sync_down_persists_supported_objects_and_price_mappings(
+async def test_sync_down_refreshes_the_catalog_and_keeps_customer_history(
     config: models.AppConfig,
     db_connection: DBConnection,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with (
-        patch("stripe.Charge.list", return_value=FakeListResponse([])),
-        patch(
-            "stripe.checkout.Session.list",
-            return_value=FakeListResponse([]),
-        ),
-        patch(
-            "stripe.Customer.list", return_value=FakeListResponse([build_customer()])
-        ),
-        patch("stripe.Invoice.list", return_value=FakeListResponse([])),
-        patch("stripe.PaymentIntent.list", return_value=FakeListResponse([])),
-        patch(
-            "stripe.Price.list",
-            side_effect=[
-                FakeListResponse([build_price()]),
-                FakeListResponse([]),
-            ],
-        ),
-        patch("stripe.Product.list", return_value=FakeListResponse([build_product()])),
-        patch(
-            "stripe.Subscription.list",
-            return_value=FakeListResponse([build_subscription()]),
-        ),
-        patch(
-            "mountaineer_billing.cli.sync_down.MaterializeSubscriptions.run",
-            new=AsyncMock(return_value=None),
-        ) as mock_materialize,
-    ):
-        summary = await StripeSyncDown(config=config).sync_objects(db_connection)
-
-    assert summary.synced_counts["customer"] == 1
-    assert summary.synced_counts["price"] == 1
-    assert summary.synced_counts["product"] == 1
-    assert summary.synced_counts["subscription"] == 1
-    assert summary.price_mappings_upserted == 1
-    assert summary.customers_enqueued == 1
-    mock_materialize.assert_awaited_once_with(
-        stripe_customer_id="cus_test",
-        _blocking=False,
-    )
-
-    stripe_objects = await db_connection.exec(select(models.StripeObject))
-    assert len(stripe_objects) == 4
-    assert {stripe_object.object_type for stripe_object in stripe_objects} == {
-        "customer",
-        "price",
-        "product",
-        "subscription",
-    }
-
-    product_prices = await db_connection.exec(select(models.ProductPrice))
-    assert len(product_prices) == 1
-    assert product_prices[0].stripe_price_id == "price_test"
-
-
-@pytest.mark.asyncio
-async def test_sync_down_updates_existing_rows_without_duplicates(
-    config: models.AppConfig,
-    db_connection: DBConnection,
-) -> None:
+    monkeypatch.delenv("MOUNTAINEER_BILLING_CONFIG", raising=False)
+    config = config.model_copy(update={"STRIPE_API_KEY": "sk_test_example"})
     await db_connection.insert(
         [
             models.StripeObject(
@@ -200,53 +125,72 @@ async def test_sync_down_updates_existing_rows_without_duplicates(
             ),
         ]
     )
+    archived = build_price(stripe_price_id="price_old")
+    archived.active = False
 
+    def respond(
+        method: str, url: str, *args: object, **kwargs: object
+    ) -> tuple[str, int, dict[str, str]]:
+        assert method.lower() == "get"
+        request = urlsplit(url)
+        params = parse_qs(request.query)
+        objects = {
+            "/v1/customers": [build_customer()],
+            "/v1/products": [build_product()],
+            "/v1/prices": [archived]
+            if params.get("active") == ["false"]
+            else [build_price()],
+            "/v1/subscriptions": [build_subscription()]
+            if params.get("status") == ["all"]
+            else [],
+        }.get(request.path, [])
+        page = dict(
+            object="list",
+            url=request.path,
+            has_more=False,
+            data=[obj.to_dict() for obj in objects],
+        )
+        return json.dumps(page), 200, {}
+
+    http = Mock(spec=stripe.HTTPClient)
+    http.name = "test"
+    http.request_with_retries.side_effect = respond
     with (
-        patch("stripe.Charge.list", return_value=FakeListResponse([])),
+        register_config_in_context(config),
+        patch.object(stripe, "default_http_client", http),
         patch(
-            "stripe.checkout.Session.list",
-            return_value=FakeListResponse([]),
-        ),
-        patch("stripe.Customer.list", return_value=FakeListResponse([])),
-        patch("stripe.Invoice.list", return_value=FakeListResponse([])),
-        patch("stripe.PaymentIntent.list", return_value=FakeListResponse([])),
+            "mountaineer_billing.cli.sync_down.MaterializeSubscriptions.run"
+        ) as submit,
         patch(
-            "stripe.Price.list",
-            side_effect=[
-                FakeListResponse([build_price()]),
-                FakeListResponse([]),
-            ],
-        ),
-        patch("stripe.Product.list", return_value=FakeListResponse([build_product()])),
-        patch("stripe.Subscription.list", return_value=FakeListResponse([])),
-        patch(
-            "mountaineer_billing.cli.sync_down.MaterializeSubscriptions.run",
-            new=AsyncMock(return_value=None),
+            "mountaineer_billing.cli.sync_down_reporter.Console",
+            partial(Console, force_interactive=True, color_system=None, width=120),
         ),
     ):
-        await StripeSyncDown(config=config).sync_objects(db_connection)
-
-    saved_products = await db_connection.exec(
-        select(models.StripeObject).where(models.StripeObject.stripe_id == "prod_test")
-    )
-    assert len(saved_products) == 1
-    assert saved_products[0].sync_status == SyncStatus.CLEAN
-    assert saved_products[0].product is not None
-    assert saved_products[0].product["name"] == "Test Product"
-
-    product_prices = await db_connection.exec(
-        select(models.ProductPrice).where(
-            models.ProductPrice.product_id == models.ProductID.SUBSCRIPTION_GOLD,
-            models.ProductPrice.price_id == models.PriceID.DEFAULT,
-        )
-    )
-    assert {p.stripe_price_id for p in product_prices} == {"price_old", "price_test"}
+        result = await asyncio.to_thread(CliRunner().invoke, billing_sync, ["down"])
+    assert result.exit_code == 0, result.exception
+    submit.assert_awaited_once_with(stripe_customer_id="cus_test", _blocking=False)
+    snapshots = await db_connection.exec(select(models.StripeObject))
+    assert sorted(row.stripe_id for row in snapshots) == [
+        "cus_test",
+        "price_old",
+        "price_test",
+        "prod_test",
+        "sub_test",
+    ]
+    assert "Synced 5 objects" in result.stderr
+    assert "2 price mappings" in result.stderr
+    saved = {row.stripe_id: row for row in snapshots}
+    assert saved["prod_test"].sync_status == SyncStatus.CLEAN
+    product = StripeProductAdapter.validate_python(saved["prod_test"].product)
+    assert product is not None and product.name == "Test Product"
+    plan = StripeSubscriptionAdapter.validate_python(saved["sub_test"].subscription)
+    assert plan is not None and plan.status == "canceled"
+    mappings = await db_connection.exec(select(models.ProductPrice))
+    assert sorted(p.stripe_price_id for p in mappings) == ["price_old", "price_test"]
+    gold = config.BILLING_PRODUCTS[0]
     assert (
         await stripe_price_id_for_product(
-            db_connection,
-            config,
-            models.ProductID.SUBSCRIPTION_GOLD,
-            config.BILLING_PRODUCTS[0].prices[0],
+            db_connection, config, gold.id, gold.prices[0]
         )
         == "price_test"
     )
@@ -257,40 +201,28 @@ async def test_sync_down_logs_progress_with_throughput_only(
     config: models.AppConfig,
     db_connection: DBConnection,
 ) -> None:
-    sync_down = StripeSyncDown(config=config)
-    sync_down.progress_log_interval_objects = 2
-    sync_down.progress_log_interval_seconds = 3600
+    driver = StripeSyncDown(config=config)
+    driver.progress_log_interval_objects = 2
+    driver.progress_log_interval_seconds = 3600
+
+    customers = FakeListResponse(
+        [build_customer(customer_id="cus_one"), build_customer(customer_id="cus_two")]
+    )
+    from mountaineer_billing.cli import sync_down
 
     with (
-        patch("stripe.Charge.list", return_value=FakeListResponse([])),
-        patch(
-            "stripe.checkout.Session.list",
-            return_value=FakeListResponse([]),
-        ),
-        patch(
-            "stripe.Customer.list",
-            return_value=FakeListResponse(
-                [
-                    build_customer(customer_id="cus_one"),
-                    build_customer(customer_id="cus_two"),
-                ]
+        patch.object(
+            sync_down,
+            "SYNC_DOWN_ENDPOINTS",
+            tuple(
+                e for e in sync_down.SYNC_DOWN_ENDPOINTS if e.object_type == "customer"
             ),
         ),
-        patch("stripe.Invoice.list", return_value=FakeListResponse([])),
-        patch("stripe.PaymentIntent.list", return_value=FakeListResponse([])),
-        patch(
-            "stripe.Price.list",
-            side_effect=[FakeListResponse([]), FakeListResponse([])],
-        ),
-        patch("stripe.Product.list", return_value=FakeListResponse([])),
-        patch("stripe.Subscription.list", return_value=FakeListResponse([])),
-        patch(
-            "mountaineer_billing.cli.sync_down.MaterializeSubscriptions.run",
-            new=AsyncMock(return_value="workflow-instance-id"),
-        ),
+        patch("stripe.Customer.list", return_value=customers),
+        patch.object(sync_down.MaterializeSubscriptions, "run"),
         patch("mountaineer_billing.cli.sync_down_reporter.LOGGER.info") as mock_info,
     ):
-        await sync_down.sync_objects(db_connection)
+        await driver.sync_objects(db_connection)
 
     rendered_messages = [
         call.args[0] % call.args[1:] if len(call.args) > 1 else call.args[0]
@@ -407,69 +339,64 @@ def test_sync_down_reports_partial_results_without_rendering_warning_markup() ->
     assert "✓" not in output.getvalue()
 
 
-def test_sync_down_command_invokes_batch_driver_with_rich_reporter(
-    config: models.AppConfig,
-) -> None:
-    fake_db_connection = object()
-    batch_driver = Mock()
-    batch_driver.sync_objects = AsyncMock(return_value=None)
-    reporter_context = MagicMock()
-    fake_reporter = Mock()
-    fake_reporter.console.is_interactive = True
-    reporter_context.__enter__.return_value = fake_reporter
-    reporter_context.__exit__.return_value = None
+@pytest.fixture
+def price_sync(
+    monkeypatch: pytest.MonkeyPatch, config: models.AppConfig
+) -> StripeSyncDown:
+    from mountaineer_billing.cli import sync_down
 
-    async def mock_run_with_db_connection(
-        *, config: models.AppConfig, handler: Callable[[object], Awaitable[None]]
-    ) -> None:
-        return await handler(fake_db_connection)
-
-    with (
-        patch(
-            "mountaineer_billing.cli.main.load_sync_config",
-            return_value=config,
-        ) as mock_load_config,
-        patch(
-            "mountaineer_billing.cli.main.run_with_db_connection",
-            new=AsyncMock(side_effect=mock_run_with_db_connection),
-        ) as mock_run_with_db,
-        patch(
-            "mountaineer_billing.cli.main.StripeSyncDown",
-            return_value=batch_driver,
-        ) as mock_batch_driver,
-        patch(
-            "mountaineer_billing.cli.main.RichSyncDownReporter",
-            return_value=reporter_context,
-        ) as mock_reporter_cls,
-    ):
-        result = CliRunner().invoke(
-            billing_sync,
-            ["down", "--config", "example.config:AppConfig"],
-        )
-
-    assert result.exit_code == 0
-    mock_load_config.assert_called_once_with("example.config:AppConfig")
-    mock_batch_driver.assert_called_once_with(config=config)
-    batch_driver.sync_objects.assert_awaited_once_with(
-        fake_db_connection,
-        reporter=fake_reporter,
+    endpoint = next(
+        e for e in sync_down.SYNC_DOWN_ENDPOINTS if e.object_type == "price"
     )
-    assert batch_driver.progress_log_interval_seconds == 0.25
-    mock_reporter_cls.assert_called_once_with()
-    mock_run_with_db.assert_awaited_once()
+    monkeypatch.setattr(sync_down, "SYNC_DOWN_ENDPOINTS", (endpoint,))
+    return StripeSyncDown(config)
+
+
+@pytest.mark.asyncio
+async def test_only_a_complete_catalog_can_retire_the_current_price(
+    price_sync: StripeSyncDown, db_connection: DBConnection, config: models.AppConfig
+) -> None:
+    gold = config.BILLING_PRODUCTS[0]
+    empty = FakeListResponse([])
+    with patch(
+        "stripe.Price.list",
+        side_effect=[
+            FakeListResponse([build_price()]),
+            empty,
+            empty,
+            stripe.APIConnectionError("archived prices unavailable"),
+            empty,
+            empty,
+        ],
+    ):
+        await price_sync.sync_objects(db_connection)
+        with pytest.raises(stripe.APIConnectionError):
+            await price_sync.sync_objects(db_connection)
+        assert (
+            await stripe_price_id_for_product(
+                db_connection, config, gold.id, gold.prices[0]
+            )
+            == "price_test"
+        )
+        await price_sync.sync_objects(db_connection)
+        with pytest.raises(ValueError, match="one synced price"):
+            await stripe_price_id_for_product(
+                db_connection, config, gold.id, gold.prices[0]
+            )
+    [historical] = await db_connection.exec(select(models.ProductPrice))
+    assert historical.stripe_price_id == "price_test" and not historical.is_current
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "order", ["active_first", "active_last", "ambiguous", "archived_only", "missing"]
+    "order", ["active_first", "active_last", "ambiguous", "archived_only"]
 )
 async def test_sync_down_selects_only_one_active_matching_offer(
+    price_sync: StripeSyncDown,
     config: models.AppConfig,
     db_connection: DBConnection,
-    monkeypatch: pytest.MonkeyPatch,
     order: str,
 ) -> None:
-    from mountaineer_billing.cli import sync_down
 
     current = build_price(stripe_price_id="price_current")
     archived = build_price(stripe_price_id="price_archived")
@@ -478,34 +405,32 @@ async def test_sync_down_selects_only_one_active_matching_offer(
     stale.unit_amount = 1999
     other_currency = build_price(stripe_price_id="price_eur")
     other_currency.currency = "eur"
-    prices = [current, stale, other_currency, archived]
+    prices = [current, stale, other_currency]
     if order == "active_last":
         prices.reverse()
     if order == "ambiguous":
         prices.append(build_price(stripe_price_id="price_other"))
     if order == "archived_only":
         prices.remove(current)
-    endpoints = tuple(
-        e for e in sync_down.SYNC_DOWN_ENDPOINTS if e.object_type == "price"
-    )
-    monkeypatch.setattr(sync_down, "SYNC_DOWN_ENDPOINTS", endpoints)
-    with patch("stripe.Price.list", return_value=FakeListResponse([*prices])):
-        for _ in range(2):
-            await StripeSyncDown(config).sync_objects(db_connection)
-    if order == "missing":
-        with patch("stripe.Price.list", return_value=FakeListResponse([])):
-            await StripeSyncDown(config).sync_objects(db_connection)
+
+    def list_prices(*, active: bool = True, **kwargs: object) -> FakeListResponse:
+        return FakeListResponse([*prices] if active else [archived])
+
+    with patch("stripe.Price.list", side_effect=list_prices):
+        await price_sync.sync_objects(db_connection)
     product = config.BILLING_PRODUCTS[0]
     offer = stripe_price_id_for_product(
         db_connection, config, product.id, product.prices[0]
     )
-    if order in {"ambiguous", "archived_only", "missing"}:
+    if order in {"ambiguous", "archived_only"}:
         with pytest.raises(ValueError, match="one synced price"):
             await offer
     else:
         assert await offer == "price_current"
     mappings = await db_connection.exec(select(models.ProductPrice))
-    assert {p.stripe_price_id for p in mappings} == {p.id for p in prices}
+    assert sorted(p.stripe_price_id for p in mappings) == sorted(
+        p.id for p in [*prices, archived]
+    )
 
 
 @pytest.mark.parametrize(
