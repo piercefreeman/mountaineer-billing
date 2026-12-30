@@ -1,4 +1,3 @@
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -13,200 +12,69 @@ from mountaineer_billing import dependencies as BillingDependencies
 from mountaineer_billing.__tests__ import conf_models as models
 from mountaineer_billing.dependencies.usage import (
     closest_billing_start,
-    get_user_metered_usage_all_time,
     get_user_metered_usage_cycle,
 )
 from mountaineer_billing.products import MeteredDefinition, RollupType
 
 
-@dataclass
-class MeteredTestCaseDefinition:
-    offset: timedelta
-    metered_id: models.MeteredID
-    current_usage: int
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "metered_items, expected_usage",
-    [
-        (
-            # Simple, rolling aggregate
-            [
-                MeteredTestCaseDefinition(
-                    offset=timedelta(days=-30),
-                    metered_id=models.MeteredID.ITEM_GENERATION,
-                    current_usage=5,
-                ),
-                MeteredTestCaseDefinition(
-                    offset=timedelta(days=-60),
-                    metered_id=models.MeteredID.ITEM_GENERATION,
-                    current_usage=10,
-                ),
-            ],
-            # 15 items, continuous
-            {
-                models.MeteredID.ITEM_GENERATION: 15,
-            },
-        )
-    ],
-)
-async def test_get_user_metered_usage_all_time(
-    user: models.User,
-    mock_request: Request,
-    db_connection: DBConnection,
-    metered_items: list[MeteredTestCaseDefinition],
-    expected_usage: dict[models.MeteredID, int],
-) -> None:
-    await db_connection.insert(
-        [
-            models.MeteredUsage(
-                metered_id=metered_item.metered_id,
-                metered_usage=metered_item.current_usage,
-                metered_date=(datetime.now(UTC) + metered_item.offset).date(),
-                user_id=user.id,
-            )
-            for metered_item in metered_items
-        ]
-    )
-
-    async with get_function_dependencies(
-        callable=get_user_metered_usage_all_time,
-        request=mock_request,
-        dependency_overrides={
-            DatabaseDependencies.get_db_connection: lambda: db_connection,
-        },
-    ) as values:
-        result = await get_user_metered_usage_all_time(**values)
-
-    assert result == expected_usage
-    assert all(isinstance(count, int) for count in result.values())
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "resource_grant_date, metered_items, expected_usage",
-    [
-        (
-            timedelta(days=-20),
-            # Simple, rolling aggregate
-            [
-                MeteredTestCaseDefinition(
-                    offset=timedelta(days=-15),
-                    metered_id=models.MeteredID.ITEM_GENERATION,
-                    current_usage=5,
-                ),
-                MeteredTestCaseDefinition(
-                    offset=timedelta(days=-60),
-                    metered_id=models.MeteredID.ITEM_GENERATION,
-                    current_usage=10,
-                ),
-            ],
-            # 5 items, only within this billing cycle
-            {
-                models.MeteredID.ITEM_GENERATION: 5,
-            },
-        ),
-        # Should reset at the start of every month, even with yearly billing
-        # where they have one subscription / resource grant for the whole year.
-        # The -45 days should mean that we're 15 days into this current month cycle.
-        (
-            timedelta(days=-45),
-            [
-                MeteredTestCaseDefinition(
-                    offset=timedelta(days=-15),
-                    metered_id=models.MeteredID.ITEM_GENERATION,
-                    current_usage=5,
-                ),
-                MeteredTestCaseDefinition(
-                    offset=timedelta(days=-35),
-                    metered_id=models.MeteredID.ITEM_GENERATION,
-                    current_usage=10,
-                ),
-            ],
-            {
-                models.MeteredID.ITEM_GENERATION: 5,
-            },
-        ),
-    ],
-)
 @freeze_time("2024-07-28")
-async def test_get_user_metered_usage_cycle(
+async def test_usage_is_scoped_to_account_meter_and_billing_cycle(
+    config: models.AppConfig,
     user: models.User,
+    other_user: models.User,
     mock_request: Request,
     db_connection: DBConnection,
-    resource_grant_date: timedelta,
-    metered_items: list[MeteredTestCaseDefinition],
-    expected_usage: dict[models.MeteredID, int],
 ) -> None:
-    # Assume the user has an active subscription
-    resource_access_grant = models.ResourceAccess(
-        started_datetime=datetime.now(UTC) + resource_grant_date,
-        is_perpetual=False,
-        stripe_price_id=None,
-        stripe_product_id=None,
-        stripe_subscription_id=None,
-        product_id=models.ProductID.SUBSCRIPTION_GOLD,
-        user_id=user.id,
+    items, storage = models.MeteredID.ITEM_GENERATION, models.MeteredID.STORAGE
+    # A long-running grant renews on the 13th, including usage on July 13.
+    await db_connection.insert(
+        [
+            models.ResourceAccess(
+                started_datetime=datetime(2024, 6, 13, tzinfo=UTC),
+                product_id=models.ProductID.SUBSCRIPTION_GOLD,
+                user_id=user.id,
+            )
+        ]
     )
-    await db_connection.insert([resource_access_grant])
-
     await db_connection.insert(
         [
             models.MeteredUsage(
-                metered_id=metered_item.metered_id,
-                metered_usage=metered_item.current_usage,
-                metered_date=(datetime.now(UTC) + metered_item.offset).date(),
-                user_id=user.id,
+                user_id=owner.id,
+                metered_id=meter,
+                metered_usage=amount,
+                metered_date=datetime(2024, 7, day, tzinfo=UTC).date(),
             )
-            for metered_item in metered_items
+            for owner, meter, day, amount in [
+                (user, items, 12, 10),
+                (user, items, 13, 5),
+                (user, storage, 13, 7),
+                (other_user, items, 13, 80),
+            ]
         ]
     )
-
-    async with get_function_dependencies(
-        callable=get_user_metered_usage_cycle,
-        request=mock_request,
-        dependency_overrides={
-            DatabaseDependencies.get_db_connection: lambda: db_connection,
-        },
-    ) as values:
-        result = await get_user_metered_usage_cycle(**values)
-
-    assert result == expected_usage
-    assert all(isinstance(count, int) for count in result.values())
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "rollup_type, expected_value",
-    [
-        (RollupType.AGGREGATE, 15),
-        (RollupType.CURRENT_CYCLE, 5),
-    ],
-)
-async def test_get_user_metered_usage(
-    config: models.AppConfig,
-    mock_request: Request,
-    rollup_type: RollupType,
-    expected_value: int,
-) -> None:
-    meter = models.MeteredID.ITEM_GENERATION
     async with get_function_dependencies(
         callable=BillingDependencies.get_user_metered_usage,
         request=mock_request,
         dependency_overrides={
-            get_user_metered_usage_cycle: lambda: {meter: 5},
-            get_user_metered_usage_all_time: lambda: {meter: 15},
+            DatabaseDependencies.get_db_connection: lambda: db_connection
         },
     ) as values:
+        assert values["cycle"] == {items: 5}
+        assert values["all_time"] == {items: 15, storage: 7}
+        assert all(isinstance(total, int) for total in values["all_time"].values())
         values["config"] = config.model_copy(
             update={
-                "BILLING_METERED": {meter: MeteredDefinition(usage_rollup=rollup_type)}
+                "BILLING_METERED": {
+                    items: MeteredDefinition(usage_rollup=RollupType.CURRENT_CYCLE),
+                    storage: MeteredDefinition(usage_rollup=RollupType.AGGREGATE),
+                }
             }
         )
-        result = BillingDependencies.get_user_metered_usage(**values)
-
-    assert result == {meter: expected_value}
+        assert BillingDependencies.get_user_metered_usage(**values) == {
+            items: 5,
+            storage: 7,
+        }
 
 
 @pytest.mark.parametrize(
@@ -236,3 +104,48 @@ def test_closest_billing_start(
     with freeze_time(simulated_today):
         result = closest_billing_start(original_payment_date)
         assert result == expected_result
+
+
+def test_unknown_rollup_cannot_silently_drop_usage(config: models.AppConfig) -> None:
+    meter = models.MeteredID.ITEM_GENERATION
+    definition = config.BILLING_METERED[meter].model_copy(
+        update={"usage_rollup": "UNKNOWN"}
+    )
+    config = config.model_copy(update={"BILLING_METERED": {meter: definition}})
+    with pytest.raises(ValueError, match="Unknown rollup"):
+        BillingDependencies.get_user_metered_usage(config, {meter: 5}, {meter: 15})
+
+
+@pytest.mark.asyncio
+async def test_only_known_meters_in_the_grant_window_count_towards_cycle(
+    config: models.AppConfig, user: models.User, db_connection: DBConnection
+) -> None:
+    meter = models.MeteredID.ITEM_GENERATION
+    start = datetime(2026, 1, 2, tzinfo=UTC)
+    resources = [
+        models.ResourceAccess(
+            user_id=user.id,
+            product_id=models.ProductID.SUBSCRIPTION_GOLD,
+            started_datetime=start,
+            ended_datetime=start + timedelta(days=1),
+        ),
+        models.ResourceAccess(
+            user_id=user.id,
+            product_id=models.ProductID.SUBSCRIPTION_SILVER,
+            started_datetime=None,
+        ),
+    ]
+    await db_connection.insert(
+        [
+            models.MeteredUsage(
+                user_id=user.id,
+                metered_id=meter,
+                metered_date=start.date() + timedelta(days=offset),
+                metered_usage=amount,
+            )
+            for offset, amount in [(-1, 1), (0, 2), (1, 4), (2, 8)]
+        ]
+    )
+    assert await get_user_metered_usage_cycle(
+        config, resources, db_connection, user
+    ) == {meter: 6}

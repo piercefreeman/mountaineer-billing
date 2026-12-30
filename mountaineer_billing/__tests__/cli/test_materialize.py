@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from io import StringIO
 from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import UUID, uuid4
@@ -18,93 +17,6 @@ from mountaineer_billing.cli.materialize import (
     MAX_PENDING_SUBMISSIONS,
     StripeSyncMaterialize,
 )
-
-
-@pytest.mark.asyncio
-async def test_materialize_users_runs_workflow_for_all_local_users_with_customer_ids(
-    config: models.AppConfig,
-    db_connection: DBConnection,
-    user: models.User,
-) -> None:
-    first_materialized_user = models.User(
-        email="first-materialized@example.com",
-        hashed_password="testing",
-        stripe_customer_id="cus_first",
-    )
-    second_materialized_user = models.User(
-        email="second-materialized@example.com",
-        hashed_password="testing",
-        stripe_customer_id="cus_second",
-    )
-    await db_connection.insert([first_materialized_user, second_materialized_user])
-
-    expected_users = sorted(
-        [first_materialized_user, second_materialized_user],
-        key=lambda candidate: str(candidate.id),
-    )
-
-    with patch(
-        "mountaineer_billing.cli.materialize.MaterializeSubscriptions.run",
-        new=AsyncMock(return_value=None),
-    ) as mock_materialize:
-        summary = await StripeSyncMaterialize(config=config).materialize_users(
-            db_connection
-        )
-
-    assert user.stripe_customer_id is None
-    assert summary.users_selected == 2
-    assert summary.users_enqueued == 2
-    assert summary.users_failed == 0
-    mock_materialize.assert_has_awaits(
-        [
-            call(
-                stripe_customer_id=materialized_user.stripe_customer_id,
-                internal_user_id=materialized_user.id,
-                _blocking=False,
-            )
-            for materialized_user in expected_users
-        ],
-        any_order=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_materialize_users_continues_after_workflow_failure(
-    config: models.AppConfig,
-    db_connection: DBConnection,
-) -> None:
-    failed_user = models.User(
-        email="failed-materialized@example.com",
-        hashed_password="testing",
-        stripe_customer_id="cus_fail",
-    )
-    successful_user = models.User(
-        email="successful-materialized@example.com",
-        hashed_password="testing",
-        stripe_customer_id="cus_success",
-    )
-    await db_connection.insert([failed_user, successful_user])
-
-    async def mock_run(
-        *,
-        stripe_customer_id: str,
-        internal_user_id: UUID,
-        _blocking: bool,
-    ) -> None:
-        if stripe_customer_id == "cus_fail":
-            raise RuntimeError(f"failed for {internal_user_id}")
-
-    with patch(
-        "mountaineer_billing.cli.materialize.MaterializeSubscriptions.run",
-        new=AsyncMock(side_effect=mock_run),
-    ):
-        summary = await StripeSyncMaterialize(config=config).materialize_users(
-            db_connection
-        )
-
-    assert summary.users_selected == 2
-    assert summary.users_enqueued == 1
-    assert summary.users_failed == 1
 
 
 @pytest.mark.asyncio
@@ -136,6 +48,8 @@ async def test_submissions_overlap_and_wait_only_for_waymark_acceptance(
         peak = max(peak, pending)
         await asyncio.sleep(0)
         pending -= 1
+        if payload == submitted[0]:
+            raise RuntimeError("queue unavailable")
         return bridge.RunInstanceResult("version", str(uuid4()))
 
     monkeypatch.setattr(bridge, "run_instance", accept)
@@ -146,8 +60,9 @@ async def test_submissions_overlap_and_wait_only_for_waymark_acceptance(
     assert peak == MAX_PENDING_SUBMISSIONS
     assert pending == 0
     assert len(submitted) == len(set(submitted)) == len(users)
-    assert summary.users_enqueued == len(users)
-    assert summary.users_failed == 0
+    assert summary.users_selected == len(users)
+    assert summary.users_enqueued == len(users) - 1
+    assert summary.users_failed == 1
 
 
 @pytest.mark.asyncio
@@ -162,6 +77,8 @@ async def test_materialize_live_progress_estimates_submission_time(
     async def enqueue(**kwargs: object) -> None:
         nonlocal now
         now += 3
+        if now == 6:
+            raise RuntimeError("queue unavailable")
 
     with (
         patch("mountaineer_billing.cli.materialize.monotonic", side_effect=lambda: now),
@@ -177,8 +94,8 @@ async def test_materialize_live_progress_estimates_submission_time(
     assert [str(update.args[0]) for update in updates] == [
         "Queueing workflows  0/3",
         "Queueing workflows  1/3 · ~6s left",
-        "Queueing workflows  2/3 · ~3s left",
-        "Queueing workflows  3/3",
+        "Queueing workflows  2/3 · ~3s left · 1 failed",
+        "Queueing workflows  3/3 · 1 failed",
     ]
 
 
@@ -187,21 +104,30 @@ async def test_materialize_live_progress_estimates_submission_time(
     [
         ([], "✓ Queued 0 workflows"),
         (["cus_ok"], "✓ Queued 1 workflow"),
+        (["cus_a", "cus_b"], "✓ Queued 2 workflows"),
         (["cus_fail", "cus_ok"], "! Queued 1 workflow"),
     ],
 )
-def test_materialize_cli_reports_submissions_on_stderr(
-    config: models.AppConfig,
+@pytest.mark.asyncio
+async def test_materialize_cli_reports_submissions_on_stderr(
+    user: models.User,
+    db_connection: DBConnection,
+    monkeypatch: pytest.MonkeyPatch,
     customers: list[str],
     expected: str,
 ) -> None:
-    db = Mock(spec=DBConnection)
-    db.exec = AsyncMock(return_value=[(uuid4(), customer) for customer in customers])
-
-    async def with_db(
-        *, config: models.AppConfig, handler: Callable[[DBConnection], Awaitable[None]]
-    ) -> None:
-        await handler(db)
+    monkeypatch.delenv("MOUNTAINEER_BILLING_CONFIG", raising=False)
+    assert user.stripe_customer_id is None
+    linked = [
+        models.User(
+            email=f"{customer}@example.com",
+            hashed_password="test",
+            stripe_customer_id=customer,
+        )
+        for customer in customers
+    ]
+    if linked:
+        await db_connection.insert(linked)
 
     async def enqueue(
         *,
@@ -212,29 +138,25 @@ def test_materialize_cli_reports_submissions_on_stderr(
         if stripe_customer_id == "cus_fail":
             raise RuntimeError("[red]offline[/red]")
 
-    with (
-        patch(
-            "mountaineer_billing.cli.main.load_sync_config", return_value=config
-        ) as load,
-        patch(
-            "mountaineer_billing.cli.main.run_with_db_connection", side_effect=with_db
-        ),
-        patch(
-            "mountaineer_billing.cli.materialize.MaterializeSubscriptions.run",
-            side_effect=enqueue,
-        ) as submit,
-    ):
-        result = CliRunner().invoke(
-            stripe_sync,
-            ["materialize", "--config", "example.config:AppConfig"],
+    with patch(
+        "mountaineer_billing.cli.materialize.MaterializeSubscriptions.run",
+        side_effect=enqueue,
+    ) as submit:
+        result = await asyncio.to_thread(
+            CliRunner().invoke, stripe_sync, ["materialize"]
         )
 
     assert result.exit_code == 0, result.exception
-    load.assert_called_once_with("example.config:AppConfig")
     assert result.stdout == ""
     assert expected in result.stderr and "\x1b" not in result.stderr
-    assert submit.await_count == len(customers)
-    assert all(call.kwargs["_blocking"] is False for call in submit.await_args_list)
+    assert submit.await_args_list == [
+        call(
+            stripe_customer_id=u.stripe_customer_id,
+            internal_user_id=u.id,
+            _blocking=False,
+        )
+        for u in sorted(linked, key=lambda u: str(u.id))
+    ]
     if "cus_fail" in customers:
         assert "[red]offline[/red]" in result.stderr
         assert "1 failed" in result.stderr

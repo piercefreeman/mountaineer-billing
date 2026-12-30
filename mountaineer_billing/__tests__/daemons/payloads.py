@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from importlib import import_module
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -270,6 +270,44 @@ def build_unpaid_session() -> tuple[Session, str]:
         ),
         customer_id,
     )
+
+
+def build_paid_session(
+    *, customer_id: str, discount: int = 0, invoice_id: str | None = None
+) -> dict[str, Any]:
+    template, _ = build_unpaid_session()
+    raw = template.model_dump(mode="json")
+    price = build_one_time_price(
+        price_id="price_pack", product_id="prod_pack", unit_amount=1999
+    )
+    item = dict(
+        id="li_1",
+        object="item",
+        amount_discount=discount,
+        amount_subtotal=1999,
+        amount_tax=0,
+        amount_total=1999 - discount,
+        currency="usd",
+        price=price.model_dump(mode="json"),
+        quantity=1,
+    )
+    raw.update(
+        customer=customer_id,
+        payment_status="paid",
+        status="complete",
+        invoice=invoice_id,
+        amount_subtotal=1999,
+        amount_total=1999 - discount,
+        currency="usd",
+        payment_intent="pi_1",
+        line_items=dict(
+            object="list",
+            url="/v1/checkout/sessions/cs_test/line_items",
+            data=[item],
+            has_more=False,
+        ),
+    )
+    return raw
 
 
 def build_invoice_payload() -> tuple[InvoiceModel, str | None]:

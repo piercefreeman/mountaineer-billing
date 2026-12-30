@@ -1,38 +1,26 @@
-from datetime import date, datetime, timedelta
+from datetime import date
 
 import pytest
-from iceaxe import DBConnection
+from iceaxe import DBConnection, select
 
 from mountaineer_billing.__tests__ import conf_models as models
 from mountaineer_billing.metered import metered_atomic_increase
 
 
 @pytest.mark.parametrize(
-    "metered_id, metered_date, current_value, new_value, expected_value",
-    [
-        # Test for new record (should create new record)
-        (models.MeteredID.ITEM_GENERATION, datetime.now().date(), None, 200, 200),
-        # Test for existing record (should increment existing record)
-        (
-            models.MeteredID.ITEM_GENERATION,
-            datetime.now().date() - timedelta(days=1),
-            100,
-            100,
-            200,
-        ),
-    ],
+    "current_value, increment, expected", [(None, 200, 200), (100, 17, 117)]
 )
 @pytest.mark.asyncio
 async def test_metered_atomic_increment(
-    metered_id: models.MeteredID,
-    metered_date: date,
     current_value: int | None,
-    new_value: int,
-    expected_value: int,
+    increment: int,
+    expected: int,
     db_connection: DBConnection,
     user: models.User,
     config: models.AppConfig,
 ) -> None:
+    metered_id = models.MeteredID.ITEM_GENERATION
+    metered_date = date(2026, 1, 3)
     if current_value is not None:
         metered_record = models.MeteredUsage(
             metered_id=metered_id,
@@ -44,11 +32,17 @@ async def test_metered_atomic_increment(
 
     result = await metered_atomic_increase(
         user=user,
-        value=new_value,
+        value=increment,
         metered_id=metered_id,
         metered_date=metered_date,
         is_perpetual=False,
         db_connection=db_connection,
         config=config,
     )
-    assert result == expected_value
+    [stored] = await db_connection.exec(select(models.MeteredUsage))
+    assert result == stored.metered_usage == expected
+    assert (stored.user_id, stored.metered_id, stored.metered_date) == (
+        user.id,
+        metered_id,
+        metered_date,
+    )

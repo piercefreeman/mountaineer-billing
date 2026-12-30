@@ -1,5 +1,4 @@
 from collections.abc import AsyncIterator
-from warnings import filterwarnings
 
 import asyncpg
 import pytest
@@ -92,10 +91,9 @@ async def db_connection(config: models.AppConfig) -> AsyncIterator[DBConnection]
         )
     )
 
-    await reset_public_schema(db_connection)
-    await create_all(db_connection)
-
     try:
+        await reset_public_schema(db_connection)
+        await create_all(db_connection)
         yield db_connection
     finally:
         await db_connection.close()
@@ -113,6 +111,13 @@ async def user(db_connection: DBConnection) -> models.User:
     return user
 
 
+@pytest_asyncio.fixture
+async def other_user(db_connection: DBConnection) -> models.User:
+    other = models.User(email="other@example.com", hashed_password="testing")
+    await db_connection.insert([other])
+    return other
+
+
 @pytest.fixture
 def user_api(config: models.AppConfig, user: models.User) -> str:
     raw_key = authorize_user(
@@ -121,11 +126,3 @@ def user_api(config: models.AppConfig, user: models.User) -> str:
         token_expiration_minutes=60,
     )
     return f"Bearer {raw_key}"
-
-
-@pytest.fixture(autouse=True)
-def ignore_warnings() -> None:
-    # Fix for:
-    # ResourceWarning: unclosed <socket.socket fd=19, family=30, type=1, proto=6, laddr=('::1', 55296, 0, 0), raddr=('::1', 5434, 0, 0)>
-    # Sometimes caused by hanging sqlalchemy connections
-    filterwarnings("ignore", category=ResourceWarning)

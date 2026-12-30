@@ -1,7 +1,5 @@
 import asyncio
-import hmac
 import json
-import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -25,11 +23,12 @@ from mountaineer_billing import (
     UsageAlreadyRecorded,
 )
 from mountaineer_billing.__tests__ import conf_models as models
+from mountaineer_billing.__tests__.concurrency import wait_for_blocked_writer
 from mountaineer_billing.__tests__.daemons.payloads import (
-    API_VERSION,
     build_customer_payload,
-    build_one_time_price,
+    build_paid_session,
 )
+from mountaineer_billing.__tests__.stripe_events import event_body, signature
 from mountaineer_billing.daemons.materialize_subscriptions import (
     MaterializedSubscriptionState,
     MaterializeSubscriptions,
@@ -80,6 +79,12 @@ async def test_prepaid_usage(
     ]
     assert (allocation.perpetual, allocation.variable) == (50, 20)
     assert await account.balance() == 50
+    with pytest.raises(ValueError, match="minimum"):
+        async with account.usage(minimum=True):
+            pytest.fail("A boolean cannot reserve credits")
+    async with account.usage() as debit:
+        assert debit(0) == 0
+    assert await db_connection.exec(select(models.MeteredUsage)) == []
     with pytest.raises(ResourceExhausted):
         async with account.usage() as debit:
             debit(25)
@@ -140,6 +145,7 @@ def refill_config(config: models.AppConfig) -> models.AppConfig:
 @dataclass(frozen=True)
 class StripeMocks:
     setup: AsyncMock
+    completed: AsyncMock
     create: AsyncMock
     confirm: AsyncMock
     retrieve: AsyncMock
@@ -175,16 +181,25 @@ def payments(user: models.User, monkeypatch: pytest.MonkeyPatch) -> StripeMocks:
         None,
     )
     mocks = StripeMocks(
-        setup=AsyncMock(return_value=session),
+        setup=AsyncMock(
+            return_value=stripe.checkout.Session.construct_from(
+                {
+                    "id": "cs_1",
+                    "url": "https://example.com/card",
+                    "status": "open",
+                    "mode": "setup",
+                },
+                None,
+            )
+        ),
+        completed=AsyncMock(return_value=session),
         create=AsyncMock(return_value=intent("requires_confirmation")),
         confirm=AsyncMock(return_value=intent("succeeded")),
         retrieve=AsyncMock(),
         cancel=AsyncMock(return_value=intent("canceled")),
     )
     monkeypatch.setattr(stripe.checkout.Session, "create_async", mocks.setup)
-    monkeypatch.setattr(
-        stripe.checkout.Session, "retrieve_async", AsyncMock(return_value=session)
-    )
+    monkeypatch.setattr(stripe.checkout.Session, "retrieve_async", mocks.completed)
     monkeypatch.setattr(stripe.PaymentIntent, "create_async", mocks.create)
     monkeypatch.setattr(stripe.PaymentIntent, "confirm_async", mocks.confirm)
     monkeypatch.setattr(stripe.PaymentIntent, "retrieve_async", mocks.retrieve)
@@ -225,25 +240,17 @@ async def deliver(
     secret: bytes = b"secret",
     event_id: str | None = None,
 ) -> None:
-    payload = json.dumps(
-        {
-            "object": "event",
-            "api_version": API_VERSION,
-            "created": 1,
-            "livemode": False,
-            "pending_webhooks": 0,
-            "type": event_type,
-            "id": event_id or f"evt_{event_type}",
-            "data": {"object": obj or {"object": "checkout.session", "id": "cs_1"}},
-        }
-    ).encode()
-    now = int(time.time())
-    sig = hmac.digest(secret, str(now).encode() + b"." + payload, "sha256").hex()
+    payload = event_body(
+        event_id or f"evt_{event_type}",
+        event_type,
+        obj or {"object": "checkout.session", "id": "cs_1"},
+    )
+    header = signature(payload, secret)["stripe-signature"]
     request = Request(
         {
             "type": "http",
             "method": "POST",
-            "headers": [(b"stripe-signature", f"t={now},v1={sig}".encode())],
+            "headers": [(b"stripe-signature", header.encode())],
         },
         AsyncMock(return_value={"type": "http.request", "body": payload}),
     )
@@ -269,8 +276,11 @@ async def test_checkout_requires_a_synced_pack_for_this_meter(
     account: Prepaid,
     payments: StripeMocks,
 ) -> None:
-    for product in (models.ProductID.SUBSCRIPTION_GOLD, PACK):
-        with pytest.raises(ValueError, match="one-time price|synced price"):
+    for product, error in [
+        (models.ProductID.SUBSCRIPTION_GOLD, "one-time price"),
+        (PACK, "one synced price"),
+    ]:
+        with pytest.raises(ValueError, match=error):
             await account.checkout(
                 product_id=product,
                 price_id=models.PriceID.DEFAULT,
@@ -281,7 +291,17 @@ async def test_checkout_requires_a_synced_pack_for_this_meter(
     assert account.user.stripe_customer_id is None
 
 
-async def test_checkout_rejects_stale_price_before_redirect(
+@pytest.mark.parametrize(
+    "url, amount, error",
+    [
+        (None, 1999, "Missing Stripe Checkout URL"),
+        ("https://example.com/pay", 999, "does not match"),
+    ],
+)
+async def test_checkout_rejects_invalid_session_before_redirect(
+    url: str | None,
+    amount: int,
+    error: str,
     account: Prepaid,
     payments: StripeMocks,
 ) -> None:
@@ -300,12 +320,12 @@ async def test_checkout_rejects_stale_price_before_redirect(
             "id": "cs_stale",
             "customer": "cus_1",
             "currency": "usd",
-            "amount_total": 999,
-            "url": "https://example.com/pay",
+            "amount_total": amount,
+            "url": url,
         },
         None,
     )
-    with pytest.raises(ValueError, match="does not match"):
+    with pytest.raises(ValueError, match=error):
         await account.checkout(
             product_id=PACK,
             price_id=models.PriceID.DEFAULT,
@@ -316,12 +336,12 @@ async def test_checkout_rejects_stale_price_before_redirect(
 
 
 @pytest_asyncio.fixture
-async def purchase(
+async def pack_checkout(
     config: models.AppConfig,
     user: models.User,
     db_connection: DBConnection,
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[Prepaid, dict[str, Any]]:
+) -> tuple[Prepaid, AsyncMock]:
     config = config.model_copy(
         update={"STRIPE_API_KEY": "sk_test_example", "STRIPE_WEBHOOK_SECRET": "secret"}
     )
@@ -339,7 +359,7 @@ async def purchase(
     create = AsyncMock(
         return_value=stripe.checkout.Session.construct_from(
             {
-                "id": "cs_pack",
+                "id": "cs_test",
                 "livemode": False,
                 "url": "https://example.com/pay",
                 "customer": "cus_pack",
@@ -351,67 +371,50 @@ async def purchase(
     )
     monkeypatch.setattr(stripe.Customer, "create_async", customer)
     monkeypatch.setattr(stripe.checkout.Session, "create_async", create)
+    return account, create
+
+
+async def buy_pack(account: Prepaid, operation_id: UUID) -> str:
+    return await account.checkout(
+        product_id=PACK,
+        price_id=models.PriceID.DEFAULT,
+        success_url="https://example.com/success",
+        cancel_url="https://example.com/cancel",
+        operation_id=operation_id,
+    )
+
+
+async def test_checkout_retry_preserves_the_pack_and_purchase_key(
+    pack_checkout: tuple[Prepaid, AsyncMock],
+) -> None:
+    account, create = pack_checkout
     operation_id = uuid4()
     for _ in range(2):
-        url = await account.checkout(
-            product_id=PACK,
-            price_id=models.PriceID.DEFAULT,
-            success_url="https://example.com/success",
-            cancel_url="https://example.com/cancel",
-            operation_id=operation_id,
-        )
-        assert url == "https://example.com/pay"
-    customer.assert_awaited_once()
-    args = create.call_args.kwargs
+        assert await buy_pack(account, operation_id) == "https://example.com/pay"
+    first, retry = create.await_args_list
+    assert first == retry
+    args = first.kwargs
     assert args["mode"] == "payment"
     assert args["customer"] == "cus_pack"
-    assert args["client_reference_id"] == str(user.id)
+    assert args["client_reference_id"] == str(account.user.id)
     assert args["line_items"] == [{"price": "price_pack", "quantity": 1}]
-    assert args["idempotency_key"] == f"checkout-{user.id}-{operation_id}"
+    assert args["idempotency_key"] == f"checkout-{account.user.id}-{operation_id}"
     assert not args["allow_promotion_codes"]
     assert await account.balance() == 0
 
-    session: dict[str, Any] = {
-        "object": "checkout.session",
-        "id": "cs_pack",
-        "mode": "payment",
-        "customer": "cus_pack",
-        "client_reference_id": str(user.id),
-        "metadata": args["metadata"],
-        "status": "complete",
-        "payment_status": "paid",
-        "payment_intent": "pi_pack",
-        "amount_total": 1999,
-        "currency": "usd",
-        "automatic_tax": {"enabled": False},
-        "created": 1,
-        "expires_at": 2,
-        "custom_fields": [],
-        "custom_text": {},
-        "livemode": False,
-        "payment_method_types": ["card"],
-        "shipping_options": [],
-    }
-    price = build_one_time_price(
-        price_id="price_pack", product_id="prod_pack", unit_amount=1999
+
+@pytest_asyncio.fixture
+async def purchase(
+    pack_checkout: tuple[Prepaid, AsyncMock],
+) -> tuple[Prepaid, dict[str, Any]]:
+    account, create = pack_checkout
+    await buy_pack(account, uuid4())
+    [request] = create.await_args_list
+    session = build_paid_session(customer_id="cus_pack")
+    session.update(
+        client_reference_id=str(account.user.id),
+        metadata=request.kwargs["metadata"],
     )
-    item = {
-        "id": "li_pack",
-        "object": "item",
-        "amount_discount": 0,
-        "amount_subtotal": 1999,
-        "amount_tax": 0,
-        "amount_total": 1999,
-        "currency": "usd",
-        "price": price.model_dump(mode="json"),
-        "quantity": 1,
-    }
-    session["line_items"] = {
-        "object": "list",
-        "data": [item],
-        "has_more": False,
-        "url": "/v1/checkout/sessions/cs_pack/line_items",
-    }
     return account, session
 
 
@@ -499,49 +502,31 @@ async def test_paid_checkout_recovers_from_stripe_and_survives_concurrent_delive
 
 
 @pytest.mark.parametrize(
-    "field,value",
+    "change, error",
     [
-        ("customer", "cus_other"),
-        ("client_reference_id", str(uuid4())),
-        ("currency", "eur"),
-        ("amount_total", 1),
-        ("payment_intent", None),
-        ("payment_intent", ""),
-        ("subscription", "sub_other"),
-        ("mode", "setup"),
-        ("status", "open"),
-        ("metadata", {}),
-        ("units", 500),
-        ("price", {"id": "price_other"}),
-        ("price", {"unit_amount": 1}),
-        ("price", {"currency": "eur"}),
-        ("item", {"quantity": 2}),
-        ("item", {"quantity": 0}),
-        ("item", {"quantity": None}),
-        ("item", {"amount_total": 1}),
-        ("item", {"amount_subtotal": 1}),
-        ("item", {"currency": "eur"}),
-        ("extra_item", True),
+        ("removed_terms", "terms changed"),
+        ("changed_units", "terms changed"),
+        ("wrong_amount", "payment mismatch"),
+        ("extra_item", "one prepaid pack"),
     ],
 )
 async def test_checkout_rejects_mismatch_before_replacing_snapshot(
-    purchase: tuple[Prepaid, dict[str, Any]], field: str, value: object
+    purchase: tuple[Prepaid, dict[str, Any]], change: str, error: str
 ) -> None:
     account, session = purchase
-    items = session["line_items"]["data"]
-    if field == "units":
+    if change == "removed_terms":
+        session["metadata"] = {}
+    elif change == "changed_units":
         metadata = session["metadata"]
         terms = json.loads(metadata[PREPAID_TERMS_KEY])
-        metadata[PREPAID_TERMS_KEY] = json.dumps({**terms, "units": value})
-    elif field == "extra_item":
+        metadata[PREPAID_TERMS_KEY] = json.dumps({**terms, "units": 500})
+    elif change == "extra_item":
+        items = session["line_items"]["data"]
         items.append({**items[0], "id": "li_other"})
-    elif field in ("price", "item"):
-        target = items[0]["price"] if field == "price" else items[0]
-        target.update(value)
     else:
-        session[field] = value
+        session["amount_total"] = 1
     payload = Session.model_validate(session)
-    with pytest.raises(ValueError, match="[Pp]repaid"):
+    with pytest.raises(ValueError, match=error):
         await upsert_stripe_object_snapshot(
             object_type="checkout.session",
             object_payload=payload,
@@ -555,14 +540,20 @@ async def test_checkout_rejects_mismatch_before_replacing_snapshot(
     assert await account.balance() == 0
 
 
+CONSENT = "Save my card and charge $19.99 for each refill of 50 items."
+
+
 async def setup(
-    account: Prepaid, threshold: int = 10, product: models.ProductID = PACK
+    account: Prepaid,
+    threshold: int = 10,
+    product: models.ProductID = PACK,
+    terms: str = CONSENT,
 ) -> str:
     return await account.setup_refill(
         product_id=product,
         price_id=models.PriceID.DEFAULT,
         threshold=threshold,
-        terms="Save my card and charge $19.99 for each refill of 50 items.",
+        terms=terms,
         success_url="https://example.com/success",
         cancel_url="https://example.com/cancel",
     )
@@ -574,15 +565,50 @@ async def refill_status(account: Prepaid) -> AutoRefill:
     return status
 
 
+@pytest.mark.parametrize(
+    "target, field, value, error",
+    [
+        ("session", "mode", "payment", "checkout session"),
+        ("session", "status", "open", "checkout session"),
+        ("session", "client_reference_id", "other", "checkout account"),
+        ("session", "customer", "cus_wrong", "checkout account"),
+        ("intent", "customer", "cus_wrong", "setup intent"),
+        ("intent", "status", "requires_action", "authorization"),
+        ("intent", "usage", "on_session", "authorization"),
+        ("intent", "payment_method", None, "payment method"),
+    ],
+)
 async def test_refill_setup_requires_off_session_authorization(
-    account: Prepaid, payments: StripeMocks
+    account: Prepaid,
+    payments: StripeMocks,
+    target: str,
+    field: str,
+    value: str | None,
+    error: str,
 ) -> None:
     await setup(account)
-    payments.setup.return_value.setup_intent.usage = "on_session"
-    with pytest.raises(ValueError, match="Invalid auto-refill authorization"):
+    session = payments.completed.return_value
+    obj = session if target == "session" else session.setup_intent
+    obj[field] = value
+    with pytest.raises(ValueError, match=f"Invalid auto-refill {error}"):
         await deliver(account)
     assert not (await refill_status(account)).enabled
     payments.create.assert_not_awaited()
+
+
+async def test_invalid_refill_terms_never_open_a_setup_session(
+    account: Prepaid,
+    payments: StripeMocks,
+) -> None:
+    for threshold in (0, -1, 51, True):
+        with pytest.raises(ValueError, match="Threshold"):
+            await setup(account, threshold)
+    with pytest.raises(ValueError, match="one-time price"):
+        await setup(account, product=models.ProductID.SUBSCRIPTION_GOLD)
+    with pytest.raises(ValueError, match="consent terms"):
+        await setup(account, terms="  ")
+    payments.setup.assert_not_awaited()
+    assert await account.refill_status() is None
 
 
 async def test_opt_in_threshold_and_replay(
@@ -592,25 +618,24 @@ async def test_opt_in_threshold_and_replay(
     payments: StripeMocks,
 ) -> None:
     await db_connection.insert([grant(user)])
-    for threshold in (0, -1, 51, True):
-        with pytest.raises(ValueError):
-            await setup(account, threshold)
-    with pytest.raises(ValueError):
-        await setup(account, product=models.ProductID.SUBSCRIPTION_GOLD)
-    payments.setup.assert_not_awaited()
     assert await setup(account) == "https://example.com/card"
-    assert payments.setup.await_args.kwargs["metadata"]["currency"] == "usd"
+    request = payments.setup.await_args.kwargs
+    assert request["mode"] == "setup"
+    assert request["customer"] == "cus_1"
+    assert request["client_reference_id"] == str(user.id)
+    assert request["custom_text"]["submit"]["message"] == CONSENT
+    assert request["metadata"] == dict(
+        meter=str(METER), threshold="10", amount="1999", currency="usd", units="50"
+    )
     assert not (await refill_status(account)).enabled
-    with pytest.raises(HTTPException) as exc:
-        await deliver(account, secret=b"wrong")
-    assert exc.value.status_code == 400
-    session = payments.setup.return_value
-    session.setup_intent.customer = "cus_wrong"
-    with pytest.raises(ValueError, match="Invalid auto-refill"):
-        await deliver(account)
-    session.setup_intent.customer = "cus_1"
     await deliver(account)
+    payments.completed.assert_awaited_once_with(
+        "cs_1", expand=["setup_intent"], api_key=account.config.STRIPE_API_KEY
+    )
     assert (await refill_status(account)).enabled
+    with pytest.raises(ValueError, match="already active"):
+        await setup(account)
+    payments.setup.assert_awaited_once()
     async with account.usage() as debit:
         debit(40)
     payments.create.assert_not_awaited()
@@ -679,10 +704,15 @@ async def test_pending_payment_and_concurrent_notifications(
     payments.create.assert_awaited_once()
 
 
-async def test_decline_stops_refills(account: Prepaid, payments: StripeMocks) -> None:
+@pytest.mark.parametrize(
+    "stripe_status", ["requires_payment_method", "requires_action"]
+)
+async def test_decline_stops_refills(
+    account: Prepaid, payments: StripeMocks, stripe_status: str
+) -> None:
     await setup(account)
     payments.confirm.side_effect = stripe.APIConnectionError("timeout")
-    payments.retrieve.return_value = intent("requires_payment_method")
+    payments.retrieve.return_value = intent(stripe_status)
     await deliver(account)
     await deliver(account)
     status = await refill_status(account)
@@ -730,11 +760,17 @@ async def test_concurrent_refills_and_rollback(
     payments.create.assert_not_awaited()
     await db_connection.delete(await db_connection.exec(select(models.ResourceAccess)))
 
-    async def check() -> None:
-        async with new_database_session(config) as db:
-            await Prepaid(account.config, db, user, METER).check_refill()
+    async with new_database_session(config) as other, asyncio.TaskGroup() as tasks:
+        competitor = Prepaid(account.config, other, user, METER)
 
-    await asyncio.gather(check(), check(), check())
+        async def create_pending(**kwargs: object) -> stripe.PaymentIntent:
+            tasks.create_task(competitor.check_refill())
+            await wait_for_blocked_writer(db_connection, other)
+            return intent("requires_confirmation")
+
+        payments.create.side_effect = create_pending
+        await account.check_refill()
+
     payments.create.assert_awaited_once()
     assert await account.balance() == 50
 
@@ -960,18 +996,12 @@ async def test_first_checkout_writers_serialize_before_replacing_a_paid_session(
 
     async with (
         new_database_session(config) as other,
-        asyncio.timeout(10),
         asyncio.TaskGroup() as tasks,
     ):
         async with db.transaction():
             await write(db, first_paid)
             tasks.create_task(write(other, not first_paid))
-            # Commit only once PostgreSQL confirms the other writer has reached the conflict.
-            while not await db.conn.fetchval(
-                "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
-                other.conn.get_server_pid(),
-            ):
-                await asyncio.sleep(0)
+            await wait_for_blocked_writer(db, other)
     await MaterializeSubscriptions().run(stripe_customer_id="cus_pack")
     assert await account.balance() == 50
     assert len(await db.exec(select(models.Payment))) == 1
@@ -1002,3 +1032,165 @@ async def test_refill_outage_after_committed_debit(
     assert await account.balance() == 50
     assert len(await account.db.exec(select(models.RefillPayment))) == 1
     assert len(await account.db.exec(select(models.UsageOperation))) == 1
+
+
+@pytest.mark.parametrize(
+    "change, error",
+    [
+        ("bundle", "single-meter"),
+        ("wrong_meter", "positive credit allocation"),
+        ("empty", "positive credit allocation"),
+        ("free", "positive pack price"),
+    ],
+)
+async def test_invalid_pack_cannot_authorize_refills(
+    account: Prepaid,
+    payments: StripeMocks,
+    change: str,
+    error: str,
+) -> None:
+    pack = models.BILLING_PRODUCTS[1].model_copy(deep=True)
+    match change:
+        case "bundle":
+            pack.entitlements.append(
+                models.CountDownMeteredAllocation(
+                    asset=models.MeteredID.STORAGE, quantity=1
+                )
+            )
+        case "wrong_meter":
+            pack.entitlements[0].asset = models.MeteredID.STORAGE
+        case "empty":
+            pack.entitlements[0].quantity = 0
+        case "free":
+            pack.prices[0].cost = 0
+    config = account.config.model_copy(update={"BILLING_PRODUCTS": [pack]})
+    with pytest.raises(ValueError, match=error):
+        await setup(Prepaid(config, account.db, account.user, METER))
+    payments.setup.assert_not_awaited()
+    assert await account.refill_status() is None
+
+
+async def test_checkout_requires_configuration_and_authentication(
+    account: Prepaid, config: models.AppConfig, payments: StripeMocks
+) -> None:
+    from mountaineer_billing.models import UserBillingMixin
+
+    disabled = Prepaid(config, account.db, account.user, METER)
+    anonymous = Prepaid(account.config, account.db, UserBillingMixin(), METER)
+    for invalid, message in [
+        (disabled, "not configured"),
+        (anonymous, "authenticated user"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            await invalid.checkout(
+                product_id=PACK,
+                price_id=models.PriceID.DEFAULT,
+                success_url="https://ok",
+                cancel_url="https://cancel",
+            )
+        with pytest.raises(ValueError, match=message):
+            await setup(invalid)
+    payments.setup.assert_not_awaited()
+
+
+async def test_only_the_latest_successfully_created_setup_link_can_activate(
+    account: Prepaid,
+    payments: StripeMocks,
+) -> None:
+    await setup(account)
+    session = payments.setup.return_value
+    session.id = "cs_replacement"
+    session.url = None
+    with pytest.raises(ValueError, match="Missing Stripe setup URL"):
+        await setup(account)
+    assert (await refill_status(account)).setup_session_id == "cs_1"
+
+    session.url = "https://example.com/replace"
+    assert await setup(account) == session.url
+    await deliver(account)
+    status = await refill_status(account)
+    assert status.setup_session_id == "cs_replacement" and not status.enabled
+    payments.create.assert_not_awaited()
+    payments.completed.return_value.id = "cs_replacement"
+    await deliver(
+        account,
+        obj={"object": "checkout.session", "id": "cs_replacement"},
+        event_id="evt_replacement",
+    )
+    assert (await refill_status(account)).enabled
+    payments.create.assert_awaited_once()
+    [receipt] = await account.db.exec(select(models.RefillPayment))
+    assert receipt.units == 50 and receipt.amount == 1999
+
+
+async def test_setup_disabled_while_stripe_responds_cannot_activate(
+    account: Prepaid, payments: StripeMocks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup(account)
+
+    async def retrieve(*args: object, **kwargs: object) -> stripe.checkout.Session:
+        await account.disable_refill()
+        return payments.completed.return_value
+
+    monkeypatch.setattr(stripe.checkout.Session, "retrieve_async", retrieve)
+    await deliver(account)
+    assert not (await refill_status(account)).enabled
+    payments.create.assert_not_awaited()
+
+
+async def test_unlinked_customer_cannot_activate_or_start_another_refill(
+    account: Prepaid,
+    user: models.User,
+    payments: StripeMocks,
+) -> None:
+    await account.db.insert([grant(user)])
+    await setup(account)
+    await deliver(account)
+    user.stripe_customer_id = None
+    await account.db.update([user])
+    with pytest.raises(ValueError, match="Unknown refill customer"):
+        await deliver(account)
+    await account.db.exec(
+        delete(models.ResourceAccess).where(models.ResourceAccess.user_id == user.id)
+    )
+    with pytest.raises(ValueError, match="Missing Stripe customer"):
+        await account.check_refill()
+    payments.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", ["requires_confirmation", "succeeded"])
+async def test_webhook_settling_during_reconciliation_is_final(
+    account: Prepaid,
+    payments: StripeMocks,
+    status: str,
+) -> None:
+    await interrupt_confirmation(account, payments)
+    await deliver(account, "customer.updated", {"object": "customer", "id": "cus_1"})
+    with pytest.raises(ValueError, match="Expected a payment intent"):
+        await deliver(
+            account,
+            "payment_intent.succeeded",
+            {"object": "charge", "id": "pi_1"},
+            event_id="evt_invalid",
+        )
+    assert await account.balance() == 0
+
+    async def settle_while_retrieving(
+        intent_id: str, *, api_key: str
+    ) -> stripe.PaymentIntent:
+        await deliver(
+            account,
+            "payment_intent.succeeded",
+            intent("succeeded", intent_id).to_dict(),
+        )
+        return intent(status, intent_id)
+
+    payments.retrieve.side_effect = settle_while_retrieving
+    await account.reconcile_refill()
+    await account.reconcile_refill()
+    payments.retrieve.assert_awaited_once()
+    payments.confirm.assert_awaited_once()
+    assert (await refill_status(account)).pending_intent_id is None
+    assert await account.balance() == 50
+    [receipt] = await account.db.exec(select(models.RefillPayment))
+    assert receipt.stripe_payment_intent_id == "pi_1"

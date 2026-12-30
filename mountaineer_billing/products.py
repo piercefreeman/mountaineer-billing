@@ -154,8 +154,7 @@ class ProductBase(BaseModel, ABC):
     }
 
     @abstractmethod
-    def get_all_metered_ids(self) -> set[MeteredIDBase]:
-        pass
+    def get_all_metered_ids(self) -> set[MeteredIDBase]: ...
 
 
 class LicensedProduct(ProductBase):

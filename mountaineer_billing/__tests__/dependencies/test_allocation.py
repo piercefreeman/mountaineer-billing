@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -8,7 +7,6 @@ from iceaxe import DBConnection
 from iceaxe.mountaineer import DatabaseDependencies
 
 from mountaineer.dependencies import get_function_dependencies
-from mountaineer_auth import AuthDependencies
 
 from mountaineer_billing import dependencies as BillingDependencies
 from mountaineer_billing.__tests__ import conf_models as models
@@ -16,64 +14,45 @@ from mountaineer_billing.exceptions import ResourceExhausted
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "has_used, should_raise",
-    [
-        (49, False),
-        (50, True),
-        (51, True),
-    ],
-)
-async def test_verify_capacity(
+async def test_capacity_checks_the_requested_quantity_against_remaining_grant(
     user: models.User,
+    other_user: models.User,
     mock_request: Request,
     db_connection: DBConnection,
-    has_used: int,
-    should_raise: bool,
 ) -> None:
-    resource_access_grant = models.ResourceAccess(
-        started_datetime=datetime.now(UTC),
-        is_perpetual=True,
-        stripe_price_id=None,
-        stripe_product_id=None,
-        stripe_subscription_id=None,
-        product_id=models.ProductID.ONEOFF_50_ITEMS,
-        user_id=user.id,
+    meter = models.MeteredID.ITEM_GENERATION
+    await db_connection.insert(
+        [
+            models.ResourceAccess(
+                started_datetime=None,
+                is_perpetual=True,
+                product_id=models.ProductID.ONEOFF_50_ITEMS,
+                user_id=owner.id,
+            )
+            for owner in (user, other_user)
+        ]
     )
-    await db_connection.insert([resource_access_grant])
-
-    overrides: dict[Callable[..., object], Callable[..., object]] = {
-        DatabaseDependencies.get_db_connection: lambda: db_connection,
-        AuthDependencies.require_valid_user: lambda: user,
-    }
-
-    verify_fn = BillingDependencies.verify_capacity(models.MeteredID.ITEM_GENERATION)
-    async with get_function_dependencies(
-        callable=verify_fn,
-        request=mock_request,
-        dependency_overrides=overrides,
-    ) as values:
-        assert verify_fn(**values)
-
-    # If we use up the 50 items, we should no longer have capacity
-    metered_usage = models.MeteredUsage(
-        metered_id=models.MeteredID.ITEM_GENERATION,
-        metered_usage=has_used,
-        metered_date=datetime.now(UTC).date(),
-        user_id=user.id,
+    await db_connection.insert(
+        [
+            models.MeteredUsage(
+                metered_id=meter,
+                metered_usage=49,
+                metered_date=datetime.now(UTC).date(),
+                user_id=user.id,
+            )
+        ]
     )
-    await db_connection.insert([metered_usage])
-
+    check = BillingDependencies.verify_capacity(meter)
     async with get_function_dependencies(
-        callable=verify_fn,
+        callable=check,
         request=mock_request,
-        dependency_overrides=overrides,
+        dependency_overrides={
+            DatabaseDependencies.get_db_connection: lambda: db_connection
+        },
     ) as values:
-        if should_raise:
-            with pytest.raises(ResourceExhausted):
-                verify_fn(**values)
-        else:
-            verify_fn(**values)
+        assert check(**values)
+        with pytest.raises(ResourceExhausted):
+            BillingDependencies.verify_capacity(meter, quantity_required=2)(**values)
 
 
 @pytest.mark.parametrize("fractions, expected", [([0.58], 29), ([0.25, 0.25], 25)])

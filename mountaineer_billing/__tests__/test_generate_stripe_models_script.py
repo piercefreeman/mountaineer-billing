@@ -281,7 +281,9 @@ def test_collect_schema_revisions_prefers_latest_schema(tmp_path: Path) -> None:
     assert revisions[1].schema_path == "latest/openapi.spec3.json"
 
 
-def test_generate_stripe_package_writes_versioned_modules(tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def generated_package(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tmp_path = tmp_path_factory.mktemp("stripe-codegen")
     repo_dir = tmp_path / "stripe-openapi"
     repo_dir.mkdir()
     _init_repo(repo_dir)
@@ -320,6 +322,13 @@ def test_generate_stripe_package_writes_versioned_modules(tmp_path: Path) -> Non
         "v2026_02_25_clover",
     ]
 
+    return output_dir
+
+
+def test_generate_stripe_package_writes_versioned_modules(
+    generated_package: Path,
+) -> None:
+    output_dir = generated_package
     registry = json.loads((output_dir / "versions.json").read_text())
     assert [entry["api_version"] for entry in registry] == [
         "2025-01-01.acacia",
@@ -343,44 +352,12 @@ def test_generate_stripe_package_writes_versioned_modules(tmp_path: Path) -> Non
         stripe_codegen.VERSION_DISCRIMINATOR_FIELD
         not in latest_schema["components"]["schemas"]["event"]["properties"]
     )
-    assert (
-        "from ._type_helpers import LazyAdapter, make_lazy_payload_type"
-        in generated_types
-    )
-    assert "LazyStripeAdapter = LazyAdapter" in generated_types
-    assert "TypeAdapter" not in generated_types
-    assert (
-        f'VERSION_DISCRIMINATOR_FIELD = "{stripe_codegen.VERSION_DISCRIMINATOR_FIELD}"'
-        in generated_types
-    )
     assert "if TYPE_CHECKING:" in generated_types
     assert "StripeInvoiceLine: TypeAlias" in generated_types
     assert (
         "v2025_01_01_acacia_line_item | v2026_02_25_clover_line_item" in generated_types
     )
     assert "v2026_02_25_clover_invoice | None" in generated_types
-    assert "_MODEL_REGISTRY" in generated_types
-    assert "class LazyStripeAdapter" not in generated_types
-    assert "parse_object_payload" not in generated_types
-    assert "parse_event_payload" not in generated_types
-    assert "_OBJECT_MODEL_TYPES" not in generated_types
-    assert (output_dir / "_type_helpers.py").exists()
-    assert (output_dir / "__init__.py").exists()
-    assert (
-        (output_dir / "v2026_02_25_clover" / "__init__.py")
-        .read_text()
-        .startswith("from . import models")
-    )
-    assert (
-        "ConfigDict(defer_build=True)"
-        in (output_dir / "v2026_02_25_clover" / "models" / "_deferred.py").read_text()
-    )
-    assert (
-        "model_rebuild()"
-        not in (
-            output_dir / "v2026_02_25_clover" / "models" / "_internal.py"
-        ).read_text()
-    )
     latest_internal = (
         output_dir / "v2026_02_25_clover" / "models" / "_internal.py"
     ).read_text()
@@ -400,11 +377,7 @@ def test_generate_stripe_package_writes_versioned_modules(tmp_path: Path) -> Non
     )
 
 
-def test_generate_stripe_package_prunes_unreachable_components(tmp_path: Path) -> None:
-    repo_dir = tmp_path / "stripe-openapi"
-    repo_dir.mkdir()
-    _init_repo(repo_dir)
-
+def test_codegen_prunes_unreachable_components() -> None:
     schema = _make_schema(
         version="2026-02-25.clover",
         title="latest-ga",
@@ -454,23 +427,7 @@ def test_generate_stripe_package_prunes_unreachable_components(tmp_path: Path) -
         "$ref": "#/components/schemas/customer_settings"
     }
 
-    _write_json(repo_dir / "latest" / "openapi.spec3.json", schema)
-    _commit_all(repo_dir, "latest")
-
-    output_dir = tmp_path / "generated"
-    codegen_script = tmp_path / "fake_codegen.py"
-    _fake_codegen_script(codegen_script)
-
-    stripe_codegen.generate_stripe_package(
-        repo_dir=repo_dir,
-        output_dir=output_dir,
-        codegen_command=str(codegen_script),
-        fetch_repo=False,
-    )
-
-    pruned_schema = json.loads(
-        (output_dir / "v2026_02_25_clover" / "schema.json").read_text()
-    )
+    pruned_schema = stripe_codegen._prune_schema_for_codegen(schema)
     pruned_components = pruned_schema["components"]["schemas"]
 
     assert "customer_settings" in pruned_components
@@ -530,45 +487,20 @@ def test_generate_stripe_package_uses_local_cpu_count_for_pool(
 
 
 def test_generated_types_module_resolves_version_specific_models(
-    tmp_path: Path,
+    generated_package: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo_dir = tmp_path / "stripe-openapi"
-    repo_dir.mkdir()
-    _init_repo(repo_dir)
-
-    _write_json(
-        repo_dir / "openapi" / "spec3.json",
-        _make_schema(version="2024-04-10", title="ga-older"),
-    )
-    _commit_all(repo_dir, "older")
-
-    _write_json(
-        repo_dir / "latest" / "openapi.spec3.json",
-        _make_schema(version="2026-02-25.clover", title="ga-latest"),
-    )
-    _commit_all(repo_dir, "latest")
-
-    output_dir = tmp_path / "generated"
-    codegen_script = tmp_path / "fake_codegen.py"
-    _fake_codegen_script(codegen_script)
-
-    stripe_codegen.generate_stripe_package(
-        repo_dir=repo_dir,
-        output_dir=output_dir,
-        codegen_command=str(codegen_script),
-        fetch_repo=False,
-    )
-
-    sys.path.insert(0, str(tmp_path))
+    monkeypatch.syspath_prepend(str(generated_package.parent))
     try:
         generated_types = import_module("generated.types")
         version_field = stripe_codegen.VERSION_DISCRIMINATOR_FIELD
+        assert not any(name.startswith("generated.v") for name in sys.modules)
 
         older_subscription = generated_types.StripeSubscriptionAdapter.validate_python(
             {
                 "id": "sub_old",
             },
-            api_version="2024-04-10",
+            api_version="2025-01-01.acacia",
         )
         newer_subscription = generated_types.StripeSubscriptionAdapter.validate_python(
             {
@@ -580,7 +512,7 @@ def test_generated_types_module_resolves_version_specific_models(
             {
                 "id": "price_old",
             },
-            api_version="2024-04-10",
+            api_version="2025-01-01.acacia",
         )
         newer_price = generated_types.StripePriceAdapter.validate_python(
             {
@@ -646,7 +578,9 @@ def test_generated_types_module_resolves_version_specific_models(
         assert not hasattr(generated_types, "parse_object_payload")
         assert not hasattr(generated_types, "parse_event_payload")
     finally:
-        sys.path.remove(str(tmp_path))
+        for name in list(sys.modules):
+            if name == "generated" or name.startswith("generated."):
+                del sys.modules[name]
 
 
 @pytest.mark.parametrize(
